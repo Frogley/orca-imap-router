@@ -1,23 +1,95 @@
-// The plugin's own worker. Orca starts it on the panel's first plugin.request and transpiles
-// this file when it loads: no build step. A save restarts it and drops its in-memory state, so
-// the total lives in orca.storage (the storage:own capability).
 import type { OrcaWorkerApi } from 'orca/worker'
+import { runReadOnlyDiagnostic } from './diagnostics.ts'
+import {
+  PLUGIN_VERSION,
+  PROTOCOL_VERSION,
+  type ConnectionTestInput,
+  type ConnectionTestResult,
+  type RouterSnapshot,
+  type SecretProtectionStatus
+} from './types.ts'
 
-const TOTAL = 'total'
+let secretProtection: SecretProtectionStatus = 'unavailable'
+let lastDiagnostic: ConnectionTestResult | null = null
+let active = false
+const activeDiagnostics = new Set<AbortController>()
 
-async function storedTotal(orca: OrcaWorkerApi): Promise<number> {
-  const value = await orca.storage.get(TOTAL)
-  return typeof value === 'number' ? value : 0
+function buildSnapshot(): RouterSnapshot {
+  return {
+    protocolVersion: PROTOCOL_VERSION,
+    pluginVersion: PLUGIN_VERSION,
+    secretProtection,
+    configuredAccountsCount: 0,
+    lastDiagnostic
+  }
+}
+
+async function detectSecretProtection(orca: OrcaWorkerApi): Promise<SecretProtectionStatus> {
+  try {
+    const result = await orca.host.call('secrets.protection')
+    secretProtection = result.status === 'os-keyring' ? 'os-keyring' : 'unavailable'
+  } catch (err) {
+    secretProtection = 'unavailable'
+    orca.log(
+      `secrets.protection check unavailable: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+  return secretProtection
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('counter.get', async () => ({ total: await storedTotal(orca) }))
-
-  orca.panels.handle('counter.add', async ({ by }) => {
-    const total = (await storedTotal(orca)) + by
-    await orca.storage.set(TOTAL, total)
-    // Every open panel hears it, so a second panel stays in step.
-    orca.panels.post('counter.changed', { total })
-    return { total }
+  active = true
+  // Phase 1 performs no background network connections until a user explicitly runs diagnostics.
+  void detectSecretProtection(orca).then(() => {
+    if (active) {
+      orca.panels.post('router.snapshotChanged', buildSnapshot())
+    }
   })
+
+  orca.panels.handle('router.getSnapshot', async () => {
+    await detectSecretProtection(orca)
+    return buildSnapshot()
+  })
+
+  orca.panels.handle('router.checkProtection', async () => {
+    const status = await detectSecretProtection(orca)
+    orca.panels.post('router.snapshotChanged', buildSnapshot())
+    return { status }
+  })
+
+  orca.panels.handle('router.testConnection', async (input: ConnectionTestInput, context) => {
+    const controller = new AbortController()
+    activeDiagnostics.add(controller)
+
+    const onCallerAbort = () => controller.abort()
+    if (context.signal.aborted) {
+      controller.abort()
+    } else {
+      context.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+
+    try {
+      const result = await runReadOnlyDiagnostic(input, {}, controller.signal)
+      lastDiagnostic = result
+      orca.log(
+        `diagnostic host=${result.host} port=${result.port} ok=${String(result.ok)} idle=${String(result.idleSupported)}`
+      )
+      orca.panels.post('router.snapshotChanged', buildSnapshot())
+      return result
+    } finally {
+      context.signal.removeEventListener('abort', onCallerAbort)
+      activeDiagnostics.delete(controller)
+    }
+  })
+}
+
+export async function deactivate(): Promise<void> {
+  active = false
+  const controllers = Array.from(activeDiagnostics)
+  activeDiagnostics.clear()
+  for (const controller of controllers) {
+    controller.abort()
+  }
+  lastDiagnostic = null
+  secretProtection = 'unavailable'
 }

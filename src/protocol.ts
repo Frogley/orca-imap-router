@@ -1,15 +1,33 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+import type {
+  ConnectionTestInput,
+  ConnectionTestResult,
+  RouterSnapshot,
+  SecretProtectionStatus
+} from './types.ts'
+
 export {}
 
 declare module 'orca' {
   interface PluginRequests {
-    /** The total the worker keeps in storage. */
-    'counter.get': { output: { total: number } }
-    /** Adds `by` to the stored total and answers the new total. */
-    'counter.add': { input: { by: number }; output: { total: number } }
+    /** Returns the sanitized Phase 1 router snapshot (no credentials). */
+    'router.getSnapshot': {
+      output: RouterSnapshot
+    }
+    /** Checks whether OS keyring protection is available via `secrets.protection`. */
+    'router.checkProtection': {
+      output: {
+        status: SecretProtectionStatus
+      }
+    }
+    /** Runs a one-shot, strictly read-only IMAP diagnostic without persisting credentials. */
+    'router.testConnection': {
+      input: ConnectionTestInput
+      output: ConnectionTestResult
+    }
   }
+
   interface PluginPanelEvents {
-    /** Posted to every open panel after the total changes. */
-    'counter.changed': { total: number }
+    /** Broadcast to open panels when snapshot state changes. */
+    'router.snapshotChanged': RouterSnapshot
   }
 }

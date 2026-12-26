@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { runReadOnlyDiagnostic, type DiagnosticImapClientLike } from './diagnostics.ts'
+import { ImapError } from './mail/imap.ts'
+import type { ConnectionTestInput } from './types.ts'
+
+function baseInput(): ConnectionTestInput {
+  return {
+    preset: '163',
+    host: 'imap.163.com',
+    port: 993,
+    tlsMode: 'tls',
+    username: 'user@example.com',
+    password: 'super-secret-auth-code',
+    folder: 'INBOX',
+    sendImapId: true,
+    previewLimit: 2
+  }
+}
+
+function fakeDiagnosticClient(
+  overrides: Partial<DiagnosticImapClientLike> & { markAsSeenCalls?: number } = {}
+): DiagnosticImapClientLike {
+  return {
+    supportsIdle: false,
+    lastIdResult: { attempted: true, status: 'ok', detail: null },
+    async connect() {},
+    async login() {},
+    async examine(folder) {
+      return { folder, exists: 2, uidValidity: 88, uidNext: 103 }
+    },
+    async searchUidsSince() {
+      return [101, 102]
+    },
+    async searchUidsAfter() {
+      return [101, 102]
+    },
+    async fetchSummaries(uids) {
+      return uids.map((uid) => ({
+        uid,
+        messageId: `<${uid}@example.invalid>`,
+        subject: `Subject ${uid}`,
+        fromName: 'Sender',
+        fromAddress: 'sender@example.invalid',
+        headerDate: 'Mon, 15 Dec 2026 09:00:00 +0000',
+        internalDate: '15-Dec-2026 09:00:00 +0000',
+        sizeBytes: 1024,
+        structureStatus: 'available',
+        parts:
+          uid === 102
+            ? [
+                {
+                  partId: '1',
+                  contentType: 'application/pdf',
+                  disposition: 'attachment',
+                  filename: 'doc.pdf',
+                  sizeBytes: 500,
+                  contentId: null
+                }
+              ]
+            : []
+      }))
+    },
+    async close() {},
+    destroy() {},
+    ...overrides
+  }
+}
+
+test('runs read-only diagnostic and recommends polling honestly when IDLE is unsupported', async () => {
+  const result = await runReadOnlyDiagnostic(baseInput(), {
+    createClient: () => fakeDiagnosticClient({ supportsIdle: false }),
+    now: () => Date.parse('2026-12-15T10:00:00Z')
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(result.idleSupported, false)
+  assert.equal(result.recommendedMode, 'poll')
+  assert.equal(result.idHandshake.status, 'ok')
+  assert.equal(result.exists, 2)
+  assert.equal(result.previews.length, 2)
+  assert.equal(result.previews[0].uid, 102)
+  assert.equal(result.previews[0].attachmentCount, 1)
+  assert.equal(JSON.stringify(result).includes('super-secret-auth-code'), false)
+})
+
+test('converts inclusive dateUntil to exclusive IMAP before date during diagnostic preview', async () => {
+  let capturedRange: { since: string; before?: string } | null = null
+  const result = await runReadOnlyDiagnostic(
+    {
+      ...baseInput(),
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-31'
+    },
+    {
+      createClient: () =>
+        fakeDiagnosticClient({
+          supportsIdle: true,
+          async searchUidsSince(range) {
+            capturedRange = range
+            return [101]
+          }
+        })
+    }
+  )
+
+  assert.equal(result.ok, true)
+  assert.equal(result.idleSupported, true)
+  assert.equal(result.recommendedMode, 'idle')
+  assert.deepEqual(capturedRange, { since: '2026-12-01', before: '2027-01-01' })
+  assert.equal(result.dateRangeMatchCount, 1)
+})
+
+test('redacts auth and proxy secrets from diagnostic errors', async () => {
+  const result = await runReadOnlyDiagnostic(
+    {
+      ...baseInput(),
+      proxyUrl: 'socks5://alice:proxy-secret-xyz@127.0.0.1:1080'
+    },
+    {
+      createClient: () =>
+        fakeDiagnosticClient({
+          async login() {
+            throw new ImapError(
+              'auth_failed',
+              'LOGIN failed with super-secret-auth-code via socks5://alice:proxy-secret-xyz@127.0.0.1:1080'
+            )
+          }
+        })
+    }
+  )
+
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'auth_failed')
+  assert.ok(result.error)
+  assert.equal(result.error.includes('super-secret-auth-code'), false)
+  assert.equal(result.error.includes('proxy-secret-xyz'), false)
+})
+
+test('rejects invalid date ranges, unsupported tlsMode, and invalid proxy URLs without connecting', async () => {
+  let created = 0
+  const deps = {
+    createClient: () => {
+      created += 1
+      return fakeDiagnosticClient()
+    }
+  }
+
+  const badDate = await runReadOnlyDiagnostic(
+    { ...baseInput(), dateSince: '2026-12-10', dateUntil: '2026-12-01' },
+    deps
+  )
+  assert.equal(badDate.ok, false)
+  assert.equal(badDate.errorCode, 'invalid_input')
+
+  const badTls = await runReadOnlyDiagnostic(
+    { ...baseInput(), tlsMode: 'plain' as 'tls' },
+    deps
+  )
+  assert.equal(badTls.ok, false)
+  assert.equal(badTls.errorCode, 'invalid_input')
+
+  const badProxy = await runReadOnlyDiagnostic(
+    { ...baseInput(), proxyUrl: 'ftp://127.0.0.1:21' },
+    deps
+  )
+  assert.equal(badProxy.ok, false)
+  assert.equal(badProxy.errorCode, 'invalid_input')
+  assert.equal(created, 0)
+})
+
+test('reports fatal ID handshake failure and respects pre-aborted signal', async () => {
+  const aborted = new AbortController()
+  aborted.abort()
+  let created = 0
+  const cancelRes = await runReadOnlyDiagnostic(
+    baseInput(),
+    {
+      createClient: () => {
+        created += 1
+        return fakeDiagnosticClient()
+      }
+    },
+    aborted.signal
+  )
+  assert.equal(cancelRes.ok, false)
+  assert.equal(cancelRes.errorCode, 'timeout')
+  assert.equal(created, 0)
+
+  const idFailRes = await runReadOnlyDiagnostic(baseInput(), {
+    createClient: () =>
+      fakeDiagnosticClient({
+        lastIdResult: { attempted: true, status: 'failed', detail: 'BYE shutdown' },
+        async login() {
+          throw new ImapError('connection_closed', 'IMAP server sent BYE')
+        }
+      })
+  })
+  assert.equal(idFailRes.ok, false)
+  assert.equal(idFailRes.errorCode, 'network_failed')
+  assert.equal(idFailRes.idHandshake.status, 'failed')
+})
