@@ -533,3 +533,30 @@ test('M14 settles runner promptly even when grandchild keeps inherited stdout pi
   assert.equal(res.timedOut, false)
   assert.equal(res.exitCode, 0)
 })
+
+test('bounds receiptId length to 256 characters and strips control characters', async () => {
+  const giantReceipt = `rcpt-\n\r\t-${'x'.repeat(500)}`
+  const client = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
+    runner: async () =>
+      makeOkResult(
+        JSON.stringify({
+          id: 'env-rcpt',
+          ok: true,
+          result: { accepted: true, receiptId: giantReceipt }
+        })
+      )
+  })
+  const res = await client.sendHandoff({
+    kind: 'session',
+    sessionId: 'sess-1',
+    subject: 'Sub',
+    body: 'Body'
+  })
+  assert.equal(res.status, 'accepted')
+  if (res.status === 'accepted') {
+    assert.ok(res.receiptId)
+    assert.ok(res.receiptId.length <= 256)
+    assert.equal(/[\x00-\x1f\x7f]/.test(res.receiptId), false)
+  }
+})

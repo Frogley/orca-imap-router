@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "imap-router",
   "name": "IMAP Router",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Generic IMAP mail routing, local archiving, and configurable Orca Bot/Session dispatch.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -18,6 +18,15 @@
         "icon": "blocks",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "imap-status",
+        "text": "IMAP",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "IMAP Router"
       }
     ]
   },

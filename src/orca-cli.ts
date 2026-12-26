@@ -651,11 +651,18 @@ function resolveExecutable(explicit?: string): string {
   return candidate || 'orca'
 }
 
+const MAX_RECEIPT_ID_CHARS = 256
+
 function extractReceiptId(resultObj: Record<string, unknown>): string | undefined {
   for (const key of ['receiptId', 'handoffId', 'deliveryId', 'messageId']) {
     const val = resultObj[key]
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim()
+    if (typeof val === 'string') {
+      const cleaned = val.replace(/[\x00-\x1f\x7f]+/g, '').trim()
+      if (cleaned.length > 0) {
+        return cleaned.length <= MAX_RECEIPT_ID_CHARS
+          ? cleaned
+          : cleaned.slice(0, MAX_RECEIPT_ID_CHARS)
+      }
     }
   }
   return undefined

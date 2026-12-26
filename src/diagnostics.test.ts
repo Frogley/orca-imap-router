@@ -74,6 +74,8 @@ test('runs read-only diagnostic and recommends polling honestly when IDLE is uns
   })
 
   assert.equal(result.ok, true)
+  assert.equal(result.host, '(redacted)')
+  assert.equal(result.port, 0)
   assert.equal(result.idleSupported, false)
   assert.equal(result.recommendedMode, 'poll')
   assert.equal(result.idHandshake.status, 'ok')
@@ -81,7 +83,11 @@ test('runs read-only diagnostic and recommends polling honestly when IDLE is uns
   assert.equal(result.previews.length, 2)
   assert.equal(result.previews[0].uid, 102)
   assert.equal(result.previews[0].attachmentCount, 1)
-  assert.equal(JSON.stringify(result).includes('super-secret-auth-code'), false)
+  const json = JSON.stringify(result)
+  assert.equal(json.includes('super-secret-auth-code'), false)
+  assert.equal(json.includes('imap.163.com'), false)
+  assert.equal(json.includes('user@example.com'), false)
+  assert.equal(json.includes('993'), false)
 })
 
 test('converts inclusive dateUntil to exclusive IMAP before date during diagnostic preview', async () => {
@@ -133,8 +139,14 @@ test('redacts auth and proxy secrets from diagnostic errors', async () => {
   assert.equal(result.ok, false)
   assert.equal(result.errorCode, 'auth_failed')
   assert.ok(result.error)
-  assert.equal(result.error.includes('super-secret-auth-code'), false)
-  assert.equal(result.error.includes('proxy-secret-xyz'), false)
+  const serialized = JSON.stringify(result)
+  assert.equal(serialized.includes('super-secret-auth-code'), false)
+  assert.equal(serialized.includes('proxy-secret-xyz'), false)
+  assert.equal(serialized.includes('127.0.0.1'), false)
+  assert.equal(serialized.includes('alice'), false)
+  assert.equal(serialized.includes('imap.163.com'), false)
+  assert.equal(serialized.includes('user@example.com'), false)
+  assert.equal(serialized.includes('LOGIN failed'), false)
 })
 
 test('rejects invalid date ranges, unsupported tlsMode, and invalid proxy URLs without connecting', async () => {
@@ -199,6 +211,7 @@ test('reports fatal ID handshake failure and respects pre-aborted signal', async
   assert.equal(idFailRes.ok, false)
   assert.equal(idFailRes.errorCode, 'network_failed')
   assert.equal(idFailRes.idHandshake.status, 'failed')
+  assert.equal(JSON.stringify(idFailRes).includes('BYE shutdown'), false)
 })
 
 test('never echoes schemeless proxy credentials, truncates huge preview fields, and prefers bounded search', async () => {
@@ -335,5 +348,62 @@ test('separates connection success from incomplete date search and rejects non-s
     assert.equal(partial.dateRangeMatchCount, null)
     assert.ok(partial.dateRangeError?.includes('连接与只读检查已成功'))
     assert.deepEqual(partial.previews, [])
+  }
+})
+
+test('redacts custom folder name, valid host/port/username, proxy target, and raw preview emails', async () => {
+  const result = await runReadOnlyDiagnostic(
+    {
+      preset: 'custom',
+      host: 'imap.secret-host.example.invalid',
+      port: 1993,
+      tlsMode: 'tls',
+      username: 'account-owner@example.invalid',
+      password: 'auth-token-value',
+      folder: 'PrivateFolderName',
+      sendImapId: true,
+      proxyUrl: 'http://proxy-user:proxy-pass@proxy-node.example.invalid:8443'
+    },
+    {
+      createClient: () =>
+        fakeDiagnosticClient({
+          async fetchSummaries() {
+            return [
+              {
+                uid: 7,
+                messageId: '<7@example.invalid>',
+                subject: 'Notice for imap.secret-host.example.invalid via proxy-node.example.invalid',
+                fromName: 'Peer',
+                fromAddress: 'peer@example.invalid',
+                headerDate: null,
+                internalDate: null,
+                sizeBytes: 120,
+                structureStatus: 'available',
+                parts: []
+              }
+            ]
+          }
+        })
+    }
+  )
+
+  assert.equal(result.ok, true)
+  assert.equal(result.host, '(redacted)')
+  assert.equal(result.port, 0)
+  assert.equal(result.folder, '(custom-folder)')
+  const serialized = JSON.stringify(result)
+  for (const forbidden of [
+    'imap.secret-host.example.invalid',
+    '1993',
+    'account-owner@example.invalid',
+    'auth-token-value',
+    'PrivateFolderName',
+    'proxy-user',
+    'proxy-pass',
+    'proxy-node.example.invalid',
+    '8443',
+    'peer@example.invalid'
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `diagnostic leaked "${forbidden}"`)
   }
 })

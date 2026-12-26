@@ -26,6 +26,8 @@ const MAX_FOLDER_CHARS = 256
 const MAX_ERROR_CHARS = 1024
 const DIAGNOSTIC_DATE_SEARCH_BUDGET_MS = 12_000
 const MAX_SECRET_SCAN_INPUT_CHARS = 512
+const REDACTED_HOST = '(redacted)'
+const REDACTED_CUSTOM_FOLDER = '(custom-folder)'
 
 export type DiagnosticImapClientLike = {
   readonly supportsIdle: boolean
@@ -63,7 +65,7 @@ function truncateText(text: string, maxChars: number): string {
 function safeHostForOutput(rawHost: unknown): string {
   if (typeof rawHost !== 'string') return '(invalid-host)'
   const trimmed = rawHost.trim()
-  return isValidHost(trimmed) ? trimmed : '(invalid-host)'
+  return isValidHost(trimmed) ? REDACTED_HOST : '(invalid-host)'
 }
 
 function safeFolderForOutput(rawFolder: unknown): string {
@@ -71,13 +73,11 @@ function safeFolderForOutput(rawFolder: unknown): string {
   const trimmed = rawFolder.trim()
   if (!trimmed) return 'INBOX'
   if (/[\r\n\0]/.test(trimmed)) return '(invalid-folder)'
-  return truncateText(trimmed, MAX_FOLDER_CHARS)
+  return trimmed.toUpperCase() === 'INBOX' ? 'INBOX' : REDACTED_CUSTOM_FOLDER
 }
 
-function safePortForOutput(rawPort: unknown): number {
-  return typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
-    ? rawPort
-    : 0
+function safePortForOutput(_rawPort: unknown): number {
+  return 0
 }
 
 function safeTlsModeForOutput(rawTls: unknown): 'tls' | 'starttls' {
@@ -110,7 +110,35 @@ function redactSecrets(message: string, secrets: readonly string[]): string {
     if (!secret) continue
     out = out.split(secret).join('***')
   }
+  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
   return truncateText(out, MAX_ERROR_CHARS)
+}
+
+function fixedDiagnosticErrorMessage(code: DiagnosticErrorCode): string {
+  switch (code) {
+    case 'invalid_input':
+      return '连接参数格式无效，请检查表单输入。'
+    case 'auth_failed':
+      return '认证失败，请核对登录名和客户端授权码。'
+    case 'network_failed':
+      return '网络连接或 TLS 握手失败，请检查服务器设置和网络状态。'
+    case 'protocol_failed':
+      return 'IMAP 协议交互失败。'
+    case 'timeout':
+      return '连接诊断超时或已取消。'
+  }
+}
+
+function safeIdHandshakeResult(raw: ImapIdResult): ImapIdResult {
+  const status = raw.status
+  let detail: string | null = null
+  if (status === 'unsupported') detail = '服务端未支持 RFC 2971 ID，已兼容跳过。'
+  else if (status === 'failed') detail = 'RFC 2971 ID 握手失败。'
+  return {
+    attempted: Boolean(raw.attempted),
+    status,
+    detail
+  }
 }
 
 function enforceResultByteBudget(result: ConnectionTestResult): ConnectionTestResult {
@@ -170,11 +198,11 @@ function countAttachments(summary: MailSummary): number {
   ).length
 }
 
-function toPreview(summary: MailSummary): DiagnosticMessagePreview {
+function toPreview(summary: MailSummary, secretsToRedact: readonly string[]): DiagnosticMessagePreview {
   return {
     uid: summary.uid,
-    subject: truncateText(summary.subject, MAX_PREVIEW_SUBJECT_CHARS),
-    fromAddress: truncateText(summary.fromAddress, MAX_PREVIEW_FIELD_CHARS),
+    subject: truncateText(redactSecrets(summary.subject, secretsToRedact), MAX_PREVIEW_SUBJECT_CHARS),
+    fromAddress: truncateText(redactSecrets(summary.fromAddress, secretsToRedact), MAX_PREVIEW_FIELD_CHARS),
     headerDate: summary.headerDate
       ? truncateText(summary.headerDate, MAX_PREVIEW_FIELD_CHARS)
       : null,
@@ -240,6 +268,8 @@ export async function runReadOnlyDiagnostic(
   const password = typeof input.password === 'string' ? input.password : ''
   const folder = typeof input.folder === 'string' ? (input.folder.trim() || 'INBOX') : ''
   const secretsToRedact: string[] = [password]
+  if (host) secretsToRedact.push(host)
+  if (username) secretsToRedact.push(username)
 
   if (typeof input.preset !== 'string' || !PROVIDER_PRESETS[input.preset]) {
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '不支持的邮箱预设。')
@@ -313,6 +343,8 @@ export async function runReadOnlyDiagnostic(
   if (proxyRaw) {
     try {
       const parsedProxy = parseProxyUrl(proxyRaw)
+      if (parsedProxy?.host) secretsToRedact.push(parsedProxy.host)
+      if (parsedProxy?.username) secretsToRedact.push(parsedProxy.username)
       if (parsedProxy?.password) secretsToRedact.push(parsedProxy.password)
     } catch {
       return makeFailure(
@@ -369,12 +401,7 @@ export async function runReadOnlyDiagnostic(
   try {
     await client.connect(signal)
     await client.login(username, password, input.sendImapId)
-    idHandshake = {
-      ...client.lastIdResult,
-      detail: client.lastIdResult.detail
-        ? redactSecrets(client.lastIdResult.detail, secretsToRedact)
-        : null
-    }
+    idHandshake = safeIdHandshakeResult(client.lastIdResult)
     idleSupported = client.supportsIdle
 
     const examine = await client.examine(folder)
@@ -430,7 +457,7 @@ export async function runReadOnlyDiagnostic(
     const previews = summaries
       .sort((a, b) => b.uid - a.uid)
       .slice(0, previewLimit)
-      .map(toPreview)
+      .map((item) => toPreview(item, secretsToRedact))
 
     const recommendedMode = idleSupported ? 'idle' : 'poll'
     const recommendedModeReason = idleSupported
@@ -439,8 +466,8 @@ export async function runReadOnlyDiagnostic(
 
     return enforceResultByteBudget({
       ok: true,
-      host,
-      port: input.port,
+      host: REDACTED_HOST,
+      port: 0,
       tlsMode: input.tlsMode,
       folder: safeFolderForOutput(examine.folder),
       latencyMs: Math.max(0, nowFn() - startedAt),
@@ -460,23 +487,14 @@ export async function runReadOnlyDiagnostic(
       testedAt: new Date(nowFn()).toISOString()
     })
   } catch (err) {
-    idHandshake = {
-      ...client.lastIdResult,
-      detail: client.lastIdResult.detail
-        ? redactSecrets(client.lastIdResult.detail, secretsToRedact)
-        : null
-    }
-    const rawMsg = signal?.aborted
-      ? '连接诊断已取消。'
-      : err instanceof Error
-        ? err.message
-        : String(err)
+    idHandshake = safeIdHandshakeResult(client.lastIdResult)
+    const errorCode = signal?.aborted ? 'timeout' : classifyError(err)
     return makeFailure(
       input,
       startedAt,
       nowFn,
-      signal?.aborted ? 'timeout' : classifyError(err),
-      redactSecrets(rawMsg, secretsToRedact),
+      errorCode,
+      fixedDiagnosticErrorMessage(errorCode),
       {
         idleSupported,
         idHandshake

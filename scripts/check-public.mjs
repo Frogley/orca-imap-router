@@ -5,6 +5,8 @@ import path from 'node:path'
 const ROOT = process.cwd()
 const EXPECTED_CAPABILITIES = ['notifications:show', 'secrets:own', 'storage:own']
 const EXPECTED_PLUGIN_ID = 'imap-router'
+const EXPECTED_STATUS_BAR_ID = 'imap-status'
+const MIN_ORCA_ENGINE_VERSION = '1.4.248'
 const ALLOWED_EMAIL_DOMAINS = [
   'example.com',
   'example.org',
@@ -79,6 +81,21 @@ function walkFiles(dirRel = '') {
   return out
 }
 
+function compareSemver(left, right) {
+  const parse = (raw) => {
+    const m = raw.trim().match(/^(\d+)\.(\d+)\.(\d+)$/)
+    if (!m) return null
+    return [Number(m[1]), Number(m[2]), Number(m[3])]
+  }
+  const a = parse(left)
+  const b = parse(right)
+  if (!a || !b) return -1
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return 0
+}
+
 function checkManifest() {
   const manifestPath = path.join(ROOT, 'orca-plugin.json')
   if (!fs.existsSync(manifestPath)) {
@@ -107,6 +124,34 @@ function checkManifest() {
   const panels = Array.isArray(manifest.contributes?.panels) ? manifest.contributes.panels : []
   if (panels.length !== 1 || panels[0]?.id !== EXPECTED_PLUGIN_ID) {
     fail(`Manifest panel id must be "${EXPECTED_PLUGIN_ID}"`)
+  }
+  const typesPath = path.join(ROOT, 'src/types.ts')
+  if (fs.existsSync(typesPath)) {
+    const typesContent = readUtf8('src/types.ts')
+    const match = typesContent.match(/export const PLUGIN_VERSION = '([^']+)'/)
+    if (!match) {
+      fail('src/types.ts is missing PLUGIN_VERSION constant')
+    } else if (manifest.version !== match[1]) {
+      fail(`Manifest version "${String(manifest.version)}" does not match PLUGIN_VERSION "${match[1]}"`)
+    }
+  }
+  const engineSpec = String(manifest.engines?.orca ?? '')
+  if (!engineSpec.startsWith('>=') || compareSemver(engineSpec.slice(2), MIN_ORCA_ENGINE_VERSION) < 0) {
+    fail(`Manifest engines.orca must be >=${MIN_ORCA_ENGINE_VERSION}, got "${engineSpec}"`)
+  }
+  const statusItems = Array.isArray(manifest.contributes?.statusBarItems)
+    ? manifest.contributes.statusBarItems
+    : []
+  if (statusItems.length !== 1 || statusItems[0]?.id !== EXPECTED_STATUS_BAR_ID) {
+    fail(`Manifest contributes.statusBarItems must declare only minimal item "${EXPECTED_STATUS_BAR_ID}"`)
+  } else {
+    const item = statusItems[0]
+    if ('command' in item) {
+      fail('Minimal statusBarItems entry must not declare "command" in Phase 2')
+    }
+    if ('alignment' in item) {
+      fail('Minimal statusBarItems entry must not declare "alignment" in Phase 2')
+    }
   }
 }
 
@@ -203,6 +248,8 @@ function checkImports(relPath, content) {
     relPath === 'src/sync.test.ts' ||
     relPath === 'src/coordinator.ts' ||
     relPath === 'src/coordinator.test.ts' ||
+    relPath === 'src/snapshot.ts' ||
+    relPath === 'src/snapshot.test.ts' ||
     relPath.startsWith('src/mail/')
 
   const isNoNetworkFile =
@@ -311,12 +358,27 @@ function checkContent(relPath, content) {
       }
     }
 
-    if (relPath.startsWith('src/') && !relPath.endsWith('.test.ts')) {
+    if (relPath.startsWith('src/') && !relPath.endsWith('.test.ts') && !relPath.endsWith('.test.tsx')) {
       if (/\bshell\s*:\s*true\b/.test(content)) {
         fail(`${relPath} must not spawn commands with shell: true`)
       }
-      if (/\bexec\s*\(/.test(content) && relPath === 'src/orca-cli.ts') {
-        fail(`${relPath} must not use shell-based exec()`)
+      if (
+        /from\s+['"](?:node:)?child_process['"]/.test(content) &&
+        /\bimport\s*\{[^}]*\bexec(?:Sync)?\b(?:\s+as\s+\w+)?[^}]*\}\s*from\s+['"](?:node:)?child_process['"]/.test(content)
+      ) {
+        fail(`${relPath} must not import shell-based exec()/execSync() from child_process`)
+      }
+      if (/\b(?:child_process|cp)\.exec(?:Sync)?\s*\(/.test(content) || /\bexecSync\s*\(/.test(content)) {
+        fail(`${relPath} must not call shell-based exec()/execSync()`)
+      }
+      if (/\bautomation\.(?:create|update|delete|list)\b/.test(content)) {
+        fail(`${relPath} must not invoke Phase 3 automation host APIs`)
+      }
+      if (
+        (relPath === 'src/worker.ts' || relPath === 'src/panel.tsx') &&
+        /clipboard\.writeText/.test(content)
+      ) {
+        fail(`${relPath} must not reference non-existent clipboard.writeText host API`)
       }
     }
     if ((relPath === 'src/archive.ts' || relPath === 'src/links.ts') && /\bfetch\s*\(/.test(content)) {
