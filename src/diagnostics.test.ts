@@ -266,7 +266,7 @@ test('never echoes credential-bearing IMAP host URLs and enforces 200 KiB result
   assert.equal(hugeFolderRes.ok, false)
   assert.ok(Buffer.byteLength(JSON.stringify(hugeFolderRes), 'utf8') <= 200 * 1024)
 
-  let capturedDateOpts: { exists?: number; maxWindows?: number; budgetMs?: number } | undefined
+  let capturedDateOpts: { exists?: number; budgetMs?: number; signal?: AbortSignal } | undefined
   let capturedLatestArgs: [number, number | undefined, number | undefined] | null = null
   await runReadOnlyDiagnostic(
     { ...baseInput(), dateSince: '2026-12-01' },
@@ -280,7 +280,8 @@ test('never echoes credential-bearing IMAP host URLs and enforces 200 KiB result
         })
     }
   )
-  assert.deepEqual(capturedDateOpts, { exists: 2, maxWindows: 12, budgetMs: 12_000 })
+  assert.equal(capturedDateOpts?.exists, 2)
+  assert.equal(capturedDateOpts?.budgetMs, 12_000)
 
   await runReadOnlyDiagnostic(baseInput(), {
     createClient: () =>
@@ -292,4 +293,47 @@ test('never echoes credential-bearing IMAP host URLs and enforces 200 KiB result
       })
   })
   assert.deepEqual(capturedLatestArgs, [2, 2, 103])
+})
+
+test('separates connection success from incomplete date search and rejects non-string optional fields', async () => {
+  const badProxyType = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    proxyUrl: 123 as unknown as string
+  })
+  assert.equal(badProxyType.ok, false)
+  assert.equal(badProxyType.errorCode, 'invalid_input')
+
+  const badSinceType = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    dateSince: ['2026-12-01'] as unknown as string
+  })
+  assert.equal(badSinceType.ok, false)
+  assert.equal(badSinceType.errorCode, 'invalid_input')
+
+  const hugeInvalidHost = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    host: `imaps://${'a'.repeat(50_000)}:secret@imap.example.invalid`
+  })
+  assert.equal(hugeInvalidHost.ok, false)
+  assert.equal(hugeInvalidHost.host, '(invalid-host)')
+
+  for (const code of ['timeout', 'protocol_limit'] as const) {
+    const partial = await runReadOnlyDiagnostic(
+      { ...baseInput(), dateSince: '2026-01-01' },
+      {
+        dateSearchBudgetMs: 500,
+        createClient: () =>
+          fakeDiagnosticClient({
+            async searchUidsSince() {
+              throw new ImapError(code, 'budget exhausted')
+            }
+          })
+      }
+    )
+    assert.equal(partial.ok, true)
+    assert.equal(partial.dateRangeStatus, 'incomplete')
+    assert.equal(partial.dateRangeMatchCount, null)
+    assert.ok(partial.dateRangeError?.includes('连接与只读检查已成功'))
+    assert.deepEqual(partial.previews, [])
+  }
 })

@@ -24,8 +24,8 @@ const MAX_PREVIEW_SUBJECT_CHARS = 256
 const MAX_PREVIEW_FIELD_CHARS = 256
 const MAX_FOLDER_CHARS = 256
 const MAX_ERROR_CHARS = 1024
-const DIAGNOSTIC_DATE_SEARCH_MAX_WINDOWS = 12
 const DIAGNOSTIC_DATE_SEARCH_BUDGET_MS = 12_000
+const MAX_SECRET_SCAN_INPUT_CHARS = 512
 
 export type DiagnosticImapClientLike = {
   readonly supportsIdle: boolean
@@ -35,7 +35,7 @@ export type DiagnosticImapClientLike = {
   examine(folder: string): Promise<ImapExamineResult>
   searchUidsSince(
     range: { since: string; before?: string },
-    options?: { exists?: number; maxWindows?: number; budgetMs?: number }
+    options?: { exists?: number; budgetMs?: number; signal?: AbortSignal }
   ): Promise<number[]>
   searchLatestUids?(limit: number, exists?: number, uidNext?: number): Promise<number[]>
   searchUidsAfter(afterUid: number): Promise<number[]>
@@ -52,6 +52,7 @@ export type DiagnosticDeps = {
     proxyUrl?: string
   }) => DiagnosticImapClientLike
   now?: () => number
+  dateSearchBudgetMs?: number
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -84,12 +85,22 @@ function safeTlsModeForOutput(rawTls: unknown): 'tls' | 'starttls' {
 }
 
 function extractUrlSecret(rawValue: string): string | null {
-  const match = rawValue.match(/(?:[a-z][a-z0-9+.-]*:\/\/)?[^/@\s:]+:([^/@\s]+)@/i)
-  if (!match?.[1]) return null
+  if (rawValue.length > MAX_SECRET_SCAN_INPUT_CHARS) return null
+  const atIndex = rawValue.lastIndexOf('@')
+  if (atIndex <= 0) return null
+  const schemeSep = rawValue.indexOf('://')
+  const authorityPrefix =
+    schemeSep >= 0 && schemeSep + 3 < atIndex
+      ? rawValue.slice(schemeSep + 3, atIndex)
+      : rawValue.slice(0, atIndex)
+  const colonIndex = authorityPrefix.indexOf(':')
+  if (colonIndex < 0 || colonIndex === authorityPrefix.length - 1) return null
+  const secretPart = authorityPrefix.slice(colonIndex + 1)
+  if (!secretPart || /[\s/]/.test(secretPart)) return null
   try {
-    return decodeURIComponent(match[1])
+    return decodeURIComponent(secretPart)
   } catch {
-    return match[1]
+    return secretPart
   }
 }
 
@@ -202,7 +213,9 @@ function makeFailure(
       status: 'skipped',
       detail: null
     },
+    dateRangeStatus: 'not_requested',
     dateRangeMatchCount: null,
+    dateRangeError: null,
     previews: [],
     errorCode,
     error: truncateText(error, MAX_ERROR_CHARS),
@@ -226,13 +239,7 @@ export async function runReadOnlyDiagnostic(
   const username = typeof input.username === 'string' ? input.username.trim() : ''
   const password = typeof input.password === 'string' ? input.password : ''
   const folder = typeof input.folder === 'string' ? (input.folder.trim() || 'INBOX') : ''
-  const proxyRaw = typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : ''
   const secretsToRedact: string[] = [password]
-
-  const rawHostSecret = host ? extractUrlSecret(host) : null
-  if (rawHostSecret) secretsToRedact.push(rawHostSecret)
-  const rawProxySecret = proxyRaw ? extractUrlSecret(proxyRaw) : null
-  if (rawProxySecret) secretsToRedact.push(rawProxySecret)
 
   if (typeof input.preset !== 'string' || !PROVIDER_PRESETS[input.preset]) {
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '不支持的邮箱预设。')
@@ -261,6 +268,20 @@ export async function runReadOnlyDiagnostic(
   if (!folder || /[\r\n\0]/.test(folder)) {
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '文件夹名称不能包含换行或控制字符。')
   }
+
+  if (input.proxyUrl !== undefined && typeof input.proxyUrl !== 'string') {
+    return makeFailure(input, startedAt, nowFn, 'invalid_input', '代理地址必须是字符串。')
+  }
+  if (input.dateSince !== undefined && typeof input.dateSince !== 'string') {
+    return makeFailure(input, startedAt, nowFn, 'invalid_input', '起始日期必须是 YYYY-MM-DD 字符串。')
+  }
+  if (input.dateUntil !== undefined && typeof input.dateUntil !== 'string') {
+    return makeFailure(input, startedAt, nowFn, 'invalid_input', '结束日期必须是 YYYY-MM-DD 字符串。')
+  }
+
+  const proxyRaw = typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : ''
+  const rawProxySecret = proxyRaw ? extractUrlSecret(proxyRaw) : null
+  if (rawProxySecret) secretsToRedact.push(rawProxySecret)
 
   const dateSince = typeof input.dateSince === 'string' ? input.dateSince.trim() : ''
   const dateUntil = typeof input.dateUntil === 'string' ? input.dateUntil.trim() : ''
@@ -358,28 +379,53 @@ export async function runReadOnlyDiagnostic(
 
     const examine = await client.examine(folder)
     let matchedUids: number[] = []
+    let dateRangeStatus: ConnectionTestResult['dateRangeStatus'] = 'not_requested'
     let dateRangeMatchCount: number | null = null
+    let dateRangeError: string | null = null
+    const dateSearchBudgetMs = Math.max(
+      1,
+      deps.dateSearchBudgetMs ?? DIAGNOSTIC_DATE_SEARCH_BUDGET_MS
+    )
 
     if (dateSince) {
-      matchedUids =
-        examine.exists > 0
-          ? await client.searchUidsSince(
-              { since: dateSince, before: dateBefore },
-              {
-                exists: examine.exists,
-                maxWindows: DIAGNOSTIC_DATE_SEARCH_MAX_WINDOWS,
-                budgetMs: DIAGNOSTIC_DATE_SEARCH_BUDGET_MS
-              }
-            )
-          : []
-      dateRangeMatchCount = matchedUids.length
+      if (examine.exists === 0) {
+        dateRangeStatus = 'complete'
+        dateRangeMatchCount = 0
+      } else {
+        try {
+          matchedUids = await client.searchUidsSince(
+            { since: dateSince, before: dateBefore },
+            {
+              exists: examine.exists,
+              budgetMs: dateSearchBudgetMs,
+              signal
+            }
+          )
+          dateRangeStatus = 'complete'
+          dateRangeMatchCount = matchedUids.length
+        } catch (err) {
+          if (signal?.aborted) throw err
+          if (
+            err instanceof ImapError &&
+            (err.code === 'timeout' || err.code === 'protocol_limit')
+          ) {
+            dateRangeStatus = 'incomplete'
+            dateRangeMatchCount = null
+            dateRangeError =
+              '连接与只读检查已成功，但该日期范围检索超出时间或响应预算，请缩小日期范围重试。'
+          } else {
+            throw err
+          }
+        }
+      }
     } else if (examine.exists > 0) {
       matchedUids = client.searchLatestUids
         ? await client.searchLatestUids(previewLimit, examine.exists, examine.uidNext)
         : await client.searchUidsAfter(0)
     }
 
-    const sampleUids = matchedUids.slice(-previewLimit).reverse()
+    const sampleUids =
+      dateRangeStatus === 'incomplete' ? [] : matchedUids.slice(-previewLimit).reverse()
     const summaries = sampleUids.length > 0 ? await client.fetchSummaries(sampleUids) : []
     const previews = summaries
       .sort((a, b) => b.uid - a.uid)
@@ -405,7 +451,9 @@ export async function runReadOnlyDiagnostic(
       recommendedMode,
       recommendedModeReason,
       idHandshake,
+      dateRangeStatus,
       dateRangeMatchCount,
+      dateRangeError,
       previews,
       errorCode: null,
       error: null,

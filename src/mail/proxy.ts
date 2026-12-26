@@ -483,7 +483,12 @@ export async function connectViaProxy(
   if (!proxy) {
     throw new Error('Proxy URL is empty')
   }
-  if (!options.targetHost || /[\r\n\0\s]/.test(options.targetHost)) {
+  const rawTargetHost = options.targetHost.trim()
+  const targetHost =
+    rawTargetHost.startsWith('[') && rawTargetHost.endsWith(']')
+      ? rawTargetHost.slice(1, -1)
+      : rawTargetHost
+  if (!targetHost || /[\r\n\0\s[\]]/.test(targetHost)) {
     throw new Error('Invalid proxy target host')
   }
   if (!Number.isInteger(options.targetPort) || options.targetPort < 1 || options.targetPort > 65535) {
@@ -507,14 +512,14 @@ export async function connectViaProxy(
         ? negotiateSocks5(
             sock as net.Socket,
             proxy,
-            options.targetHost,
+            targetHost,
             options.targetPort,
             handshakeAbort.signal
           )
         : negotiateHttpConnect(
             sock,
             proxy,
-            options.targetHost,
+            targetHost,
             options.targetPort,
             handshakeAbort.signal
           ),

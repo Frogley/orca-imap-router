@@ -25,7 +25,9 @@ const syntheticDiagnosticSnapshot: RouterSnapshot = {
       status: 'ok',
       detail: null
     },
+    dateRangeStatus: 'complete',
     dateRangeMatchCount: 2,
+    dateRangeError: null,
     previews: [
       {
         uid: 112,

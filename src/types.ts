@@ -299,7 +299,9 @@ export type ConnectionTestResult = {
   recommendedMode: 'idle' | 'poll' | null
   recommendedModeReason: string | null
   idHandshake: DiagnosticIdHandshake
+  dateRangeStatus: 'not_requested' | 'complete' | 'incomplete'
   dateRangeMatchCount: number | null
+  dateRangeError: string | null
   previews: DiagnosticMessagePreview[]
   errorCode: DiagnosticErrorCode | null
   error: string | null

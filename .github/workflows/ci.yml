@@ -36,6 +36,15 @@ jobs:
           node scripts/check-public.mjs
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             node scripts/check-public.mjs --history "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              node scripts/check-public.mjs --history "${BEFORE}..${{ github.sha }}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              node scripts/check-public.mjs --history "HEAD~1..HEAD"
+            else
+              node scripts/check-public.mjs --history "HEAD"
+            fi
           fi
 
       - name: Run core tests

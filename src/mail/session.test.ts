@@ -30,6 +30,7 @@ test('auto mode falls back honestly to polling when server lacks IDLE capability
   const sleeps: number[] = []
   const ticks: string[] = []
   const states: ImapSessionSnapshot[] = []
+  const fixedNow = Date.parse('2026-12-15T10:00:00.000Z')
 
   const manager = new ImapSessionManager(
     {
@@ -44,6 +45,7 @@ test('auto mode falls back honestly to polling when server lacks IDLE capability
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
       createClient: () => createFakeClient({ supportsIdle: false }),
       sleep: async (ms) => {
         sleeps.push(ms)

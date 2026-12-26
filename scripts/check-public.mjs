@@ -278,7 +278,7 @@ function checkHistoryRange(range) {
   try {
     diffText = execFileSync(
       'git',
-      ['log', '-p', '--no-color', '--format=@@COMMIT:%H@@', range],
+      ['log', '-p', '--no-color', '--format=@@COMMIT:%H@@%n%B%n@@ENDMETA@@', range],
       { cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
     )
   } catch (err) {
@@ -286,15 +286,29 @@ function checkHistoryRange(range) {
     return
   }
 
+  let inMeta = false
   let currentFile = '(history)'
-  const addedLines = []
+  const linesToScan = []
   for (const line of diffText.split('\n')) {
+    if (line.startsWith('@@COMMIT:')) {
+      inMeta = true
+      currentFile = `(commit ${line.slice(9, 16)} message)`
+      continue
+    }
+    if (line === '@@ENDMETA@@') {
+      inMeta = false
+      continue
+    }
+    if (inMeta) {
+      if (line) linesToScan.push({ file: currentFile, text: line })
+      continue
+    }
     if (line.startsWith('+++ b/')) {
       currentFile = line.slice(6)
       continue
     }
     if (line.startsWith('+') && !line.startsWith('+++')) {
-      addedLines.push({ file: currentFile, text: line.slice(1) })
+      linesToScan.push({ file: currentFile, text: line.slice(1) })
     }
   }
 
@@ -311,7 +325,7 @@ function checkHistoryRange(range) {
   ]
   const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g
 
-  for (const entry of addedLines) {
+  for (const entry of linesToScan) {
     if (entry.file === 'scripts/check-public.mjs') continue
     for (const pattern of localPathPatterns) {
       if (pattern.test(entry.text)) {

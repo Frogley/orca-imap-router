@@ -506,3 +506,63 @@ test('encodes IPv4-mapped IPv6 targets over SOCKS5 without throwing', async () =
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('normalizes bracketed IPv6 targets for HTTP CONNECT and SOCKS5', async () => {
+  const connectLines: string[] = []
+  const httpSockets = new Set<net.Socket>()
+  const httpServer = net.createServer((client) => {
+    httpSockets.add(client)
+    client.on('close', () => httpSockets.delete(client))
+    client.on('error', () => {})
+    client.once('data', (chunk) => {
+      connectLines.push(chunk.toString('utf8').split('\r\n')[0] ?? '')
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    })
+  })
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()))
+  const httpPort = (httpServer.address() as net.AddressInfo).port
+
+  const socksPackets: Buffer[] = []
+  const socksSockets = new Set<net.Socket>()
+  const socksServer = net.createServer((client) => {
+    socksSockets.add(client)
+    client.on('close', () => socksSockets.delete(client))
+    client.on('error', () => {})
+    let stage = 0
+    client.on('data', (chunk) => {
+      if (stage === 0) {
+        stage = 1
+        client.write(Buffer.from([0x05, 0x00]))
+      } else {
+        socksPackets.push(Buffer.from(chunk))
+        client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+      }
+    })
+  })
+  await new Promise<void>((resolve) => socksServer.listen(0, '127.0.0.1', () => resolve()))
+  const socksPort = (socksServer.address() as net.AddressInfo).port
+
+  try {
+    const c1 = await connectViaProxy({
+      proxyUrl: `http://127.0.0.1:${httpPort}`,
+      targetHost: '[::1]',
+      targetPort: 993
+    })
+    c1.destroy()
+    assert.equal(connectLines[0], 'CONNECT [::1]:993 HTTP/1.1')
+
+    const c2 = await connectViaProxy({
+      proxyUrl: `socks5://127.0.0.1:${socksPort}`,
+      targetHost: '[::1]',
+      targetPort: 993
+    })
+    c2.destroy()
+    const pkt = Buffer.concat(socksPackets)
+    assert.equal(pkt[3], 0x04)
+  } finally {
+    for (const s of httpSockets) s.destroy()
+    for (const s of socksSockets) s.destroy()
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    await new Promise<void>((resolve) => socksServer.close(() => resolve()))
+  }
+})

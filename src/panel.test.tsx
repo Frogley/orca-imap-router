@@ -37,7 +37,9 @@ test('renders Chinese diagnostic panel, clears password on submit, and shows IDL
           recommendedMode: 'poll',
           recommendedModeReason: '服务器 CAPABILITY 未声明 IDLE，自动模式将定时轮询。',
           idHandshake: { attempted: true, status: 'ok', detail: null },
+          dateRangeStatus: 'not_requested',
           dateRangeMatchCount: null,
+          dateRangeError: null,
           previews: [
             {
               uid: 9,
@@ -131,7 +133,9 @@ test('does not let slow diagnostic response overwrite newer pushed snapshot', as
             recommendedMode: 'idle',
             recommendedModeReason: 'new',
             idHandshake: { attempted: false, status: 'skipped', detail: null },
+            dateRangeStatus: 'not_requested',
             dateRangeMatchCount: null,
+            dateRangeError: null,
             previews: [
               {
                 uid: 10,
@@ -164,7 +168,9 @@ test('does not let slow diagnostic response overwrite newer pushed snapshot', as
           recommendedMode: null,
           recommendedModeReason: null,
           idHandshake: { attempted: false, status: 'skipped', detail: null },
+          dateRangeStatus: 'not_requested',
           dateRangeMatchCount: null,
+          dateRangeError: null,
           previews: [],
           errorCode: 'timeout',
           error: 'stale failure',
@@ -209,6 +215,48 @@ test('validates required diagnostic fields and clears password when request fail
   assert.equal(view.valueOf({ label: '授权码 / 密码' }), '')
   assert.ok(view.find({ text: /诊断请求失败/ }))
   assert.equal(view.find({ text: /should-clear-on-fail/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('shows connection success with warning badge when date search is incomplete', async () => {
+  const host = mockHost({
+    requests: {
+      'router.getSnapshot': () => ({
+        ...baseSnapshot('os-keyring'),
+        lastDiagnostic: {
+          ok: true,
+          host: 'imap.example.invalid',
+          port: 993,
+          tlsMode: 'tls',
+          folder: 'INBOX',
+          latencyMs: 95,
+          exists: 50000,
+          uidValidity: 42,
+          uidNext: 50001,
+          idleSupported: false,
+          recommendedMode: 'poll',
+          recommendedModeReason: '未声明 IDLE',
+          idHandshake: { attempted: true, status: 'ok', detail: null },
+          dateRangeStatus: 'incomplete',
+          dateRangeMatchCount: null,
+          dateRangeError: '连接与只读检查已成功，但该日期范围检索超出时间或响应预算，请缩小日期范围重试。',
+          previews: [],
+          errorCode: null,
+          error: null,
+          testedAt: '2026-12-15T10:00:00.000Z'
+        }
+      }),
+      'router.checkProtection': () => ({ status: 'os-keyring' })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ label: '诊断结果：连接成功' }))
+  assert.ok(view.find({ text: '日期检索未完成' }))
+  assert.ok(view.find({ text: /超出时间或响应预算/ }))
+  assert.equal(view.find({ text: /指定日期区间命中/ }), null)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

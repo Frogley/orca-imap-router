@@ -44,7 +44,6 @@ export const MAX_COMMAND_TEXT_BYTES = 4 * 1024 * 1024
 export const MAX_COMMAND_TOTAL_MS = 60_000
 export const DEFAULT_COMMAND_LITERAL_BUDGET_BYTES = 16 * 1024 * 1024
 export const DEFAULT_SEARCH_WINDOW_SIZE = 2000
-export const DEFAULT_DATE_SEARCH_MAX_WINDOWS = 12
 export const DEFAULT_DATE_SEARCH_BUDGET_MS = 12_000
 const MAX_SEARCH_WINDOWS = 50
 const MAX_IDLE_INIT_FRAMES = 256
@@ -157,8 +156,12 @@ type ParsedFrame = {
   literals: Uint8Array[]
 }
 
+function stripIpv6Brackets(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
 function isLoopbackHost(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  const normalized = stripIpv6Brackets(host.trim().toLowerCase())
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost'
 }
 
@@ -453,10 +456,11 @@ export class ImapClient {
         throw new ImapError('timeout', 'IMAP connection aborted')
       }
 
-      const { host, port, tlsMode, proxyUrl, allowInsecurePlain } = this.options
-      if (!isValidHost(host)) {
+      const { host: rawHost, port, tlsMode, proxyUrl, allowInsecurePlain } = this.options
+      if (!isValidHost(rawHost)) {
         throw new ImapError('invalid_argument', 'Invalid IMAP host')
       }
+      const host = stripIpv6Brackets(rawHost)
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new ImapError('invalid_argument', 'Invalid IMAP port')
       }
@@ -888,19 +892,18 @@ export class ImapClient {
   }
 
   /**
-   * Search UIDs by IMAP INTERNALDATE range (`since` inclusive, `before` exclusive).
-   * When `exists` is supplied, scans bounded message sequence windows so sparse UIDNEXT gaps
-   * never trigger hundreds of redundant round trips.
+   * Search UIDs by IMAP INTERNALDATE range (`since` inclusive, `before` exclusive) using a single
+   * stable `UID SEARCH SINCE ... [BEFORE ...]` command so large mailboxes are not capped by fixed
+   * window counts and concurrent EXPUNGE operations cannot cause sequence drift misses.
+   * Remaining `budgetMs` is enforced directly on the in-flight command deadline.
    */
   async searchUidsSince(
     range: ImapDateRange,
-    optionsOrMaxUid?:
-      | number
-      | {
-          exists?: number
-          maxWindows?: number
-          budgetMs?: number
-        }
+    options?: {
+      exists?: number
+      budgetMs?: number
+      signal?: AbortSignal
+    }
   ): Promise<number[]> {
     return this.withLock(async () => {
       const sinceToken = formatImapDate(range.since)
@@ -916,57 +919,20 @@ export class ImapClient {
         criteria += ` BEFORE ${beforeToken}`
       }
 
-      const opts = typeof optionsOrMaxUid === 'number' ? undefined : optionsOrMaxUid
-      const maxUid = typeof optionsOrMaxUid === 'number' ? optionsOrMaxUid : undefined
-      const maxWindows = Math.max(1, opts?.maxWindows ?? DEFAULT_DATE_SEARCH_MAX_WINDOWS)
-      const budgetMs = Math.max(100, opts?.budgetMs ?? DEFAULT_DATE_SEARCH_BUDGET_MS)
-      const deadline = Date.now() + budgetMs
-
-      if (opts?.exists !== undefined) {
-        if (!Number.isSafeInteger(opts.exists) || opts.exists < 0) {
-          throw new ImapError('invalid_argument', `Invalid EXISTS count "${opts.exists}"`)
+      if (options?.exists !== undefined) {
+        if (!Number.isSafeInteger(options.exists) || options.exists < 0) {
+          throw new ImapError('invalid_argument', `Invalid EXISTS count "${options.exists}"`)
         }
-        if (opts.exists === 0) return []
-        const collected = new Set<number>()
-        let windows = 0
-        for (let lo = 1; lo <= opts.exists; lo += DEFAULT_SEARCH_WINDOW_SIZE) {
-          windows += 1
-          if (windows > maxWindows || Date.now() >= deadline) {
-            throw new ImapError(
-              'protocol_limit',
-              'Date range search exceeded bounded window or time budget'
-            )
-          }
-          const hi = Math.min(opts.exists, lo + DEFAULT_SEARCH_WINDOW_SIZE - 1)
-          const frames = await this.runCommand(`UID SEARCH ${lo}:${hi} ${criteria}`)
-          for (const uid of this.extractSearchUids(frames)) {
-            collected.add(uid)
-          }
-        }
-        return Array.from(collected).sort((a, b) => a - b)
+        if (options.exists === 0) return []
       }
 
-      if (maxUid !== undefined && isValidUid(maxUid)) {
-        const collected = new Set<number>()
-        let windows = 0
-        for (let lo = 1; lo <= maxUid; lo += DEFAULT_SEARCH_WINDOW_SIZE) {
-          windows += 1
-          if (windows > maxWindows || Date.now() >= deadline) {
-            throw new ImapError(
-              'protocol_limit',
-              'Date range search exceeded bounded window or time budget'
-            )
-          }
-          const hi = Math.min(maxUid, lo + DEFAULT_SEARCH_WINDOW_SIZE - 1)
-          const frames = await this.runCommand(`UID SEARCH UID ${lo}:${hi} ${criteria}`)
-          for (const uid of this.extractSearchUids(frames, (u) => u >= lo && u <= hi)) {
-            collected.add(uid)
-          }
-        }
-        return Array.from(collected).sort((a, b) => a - b)
-      }
-
-      const frames = await this.runCommand(`UID SEARCH ${criteria}`)
+      const budgetMs = Math.max(1, options?.budgetMs ?? DEFAULT_DATE_SEARCH_BUDGET_MS)
+      const frames = await this.runCommand(
+        `UID SEARCH ${criteria}`,
+        options?.signal,
+        DEFAULT_COMMAND_LITERAL_BUDGET_BYTES,
+        budgetMs
+      )
       return this.extractSearchUids(frames)
     })
   }
@@ -1411,25 +1377,27 @@ export class ImapClient {
   private async runCommand(
     commandBody: string,
     signal?: AbortSignal,
-    literalBudgetBytes = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES
+    literalBudgetBytes = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES,
+    timeoutBudgetMs?: number
   ): Promise<ParsedFrame[]> {
     const tag = this.nextTag()
     this.resetCommandBudget(literalBudgetBytes)
     await this.writeRaw(`${tag} ${commandBody}\r\n`)
-    return this.collectTaggedFrames(tag, signal)
+    return this.collectTaggedFrames(tag, signal, timeoutBudgetMs)
   }
 
   private async sendArgsAndCollect(
     tag: string,
     commandName: string,
     args: Array<{ text: string; trailingLiteral?: Buffer }>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutBudgetMs?: number
   ): Promise<ParsedFrame[]> {
     this.resetCommandBudget(DEFAULT_COMMAND_LITERAL_BUDGET_BYTES)
     const hasLiteral = args.some((a) => Boolean(a.trailingLiteral))
     if (!hasLiteral) {
       await this.writeRaw(`${tag} ${commandName} ${args.map((a) => a.text).join(' ')}\r\n`)
-      return this.collectTaggedFrames(tag, signal)
+      return this.collectTaggedFrames(tag, signal, timeoutBudgetMs)
     }
 
     await this.writeRaw(`${tag} ${commandName}`)
@@ -1449,14 +1417,23 @@ export class ImapClient {
       await this.writeRaw(arg.trailingLiteral)
     }
     await this.writeRaw('\r\n')
-    return this.collectTaggedFrames(tag, signal)
+    return this.collectTaggedFrames(tag, signal, timeoutBudgetMs)
   }
 
-  private async collectTaggedFrames(tag: string, signal?: AbortSignal): Promise<ParsedFrame[]> {
+  private async collectTaggedFrames(
+    tag: string,
+    signal?: AbortSignal,
+    timeoutBudgetMs?: number
+  ): Promise<ParsedFrame[]> {
     const collected: ParsedFrame[] = []
     let frameCount = 0
     let textBytes = 0
-    const deadline = Date.now() + Math.min(MAX_COMMAND_TOTAL_MS, this.commandTimeoutMs * 2)
+    const maxBudget = Math.min(MAX_COMMAND_TOTAL_MS, this.commandTimeoutMs * 2)
+    const effectiveBudget =
+      timeoutBudgetMs !== undefined
+        ? Math.max(1, Math.min(MAX_COMMAND_TOTAL_MS, timeoutBudgetMs))
+        : maxBudget
+    const deadline = Date.now() + effectiveBudget
 
     while (true) {
       const remaining = deadline - Date.now()
@@ -1465,7 +1442,15 @@ export class ImapClient {
         this.abortForProtocolLimit(err)
         throw err
       }
-      const frame = await this.readNextFrame(Math.min(this.commandTimeoutMs, remaining), signal)
+      let frame: ParsedFrame
+      try {
+        frame = await this.readNextFrame(Math.min(this.commandTimeoutMs, remaining), signal)
+      } catch (err) {
+        if (err instanceof ImapError && err.code === 'timeout') {
+          this.abortForProtocolLimit(err)
+        }
+        throw err
+      }
       frameCount += 1
       textBytes += frame.line.length
       if (frameCount > MAX_COMMAND_FRAMES) {

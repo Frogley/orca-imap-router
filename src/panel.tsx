@@ -363,6 +363,9 @@ export default function Panel() {
                   建议模式：{diagnostic.recommendedMode === 'idle' ? 'IDLE 实时推送' : '定时轮询'}
                 </Badge>
               ) : null}
+              {diagnostic.ok && diagnostic.dateRangeStatus === 'incomplete' ? (
+                <Badge tone="warning">日期检索未完成</Badge>
+              ) : null}
             </Row>
 
             {diagnostic.recommendedModeReason ? (
@@ -379,7 +382,11 @@ export default function Panel() {
               </Text>
             ) : null}
 
-            {diagnostic.dateRangeMatchCount !== null ? (
+            {diagnostic.dateRangeStatus === 'incomplete' ? (
+              <Text size="xs" tone="warning">
+                {diagnostic.dateRangeError ?? '连接与只读检查已成功，但该日期范围检索超出时间或响应预算，请缩小日期范围重试。'}
+              </Text>
+            ) : diagnostic.dateRangeMatchCount !== null ? (
               <Text size="xs">指定日期区间命中：{diagnostic.dateRangeMatchCount} 封</Text>
             ) : null}
 
