@@ -35,6 +35,8 @@
     "src/sync.test.ts",
     "src/coordinator.ts",
     "src/coordinator.test.ts",
+    "src/snapshot.ts",
+    "src/snapshot.test.ts",
     "src/mail/**/*.ts"
   ]
 }

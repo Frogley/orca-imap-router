@@ -1,8 +1,8 @@
 export const PLUGIN_ID = 'imap-router' as const
-export const PLUGIN_VERSION = '0.1.1' as const
+export const PLUGIN_VERSION = '0.2.0' as const
 export const STORAGE_SCHEMA_VERSION = 1 as const
 export const ARCHIVE_SCHEMA_VERSION = 1 as const
-export const PROTOCOL_VERSION = 1 as const
+export const PROTOCOL_VERSION = 2 as const
 
 export const DEFAULT_POLL_INTERVAL_MINUTES = 5
 export const MIN_POLL_INTERVAL_MINUTES = 1
@@ -418,6 +418,14 @@ export type DiagnosticErrorCode =
   | 'protocol_failed'
   | 'timeout'
 
+export type AccountDiagnosticInput = {
+  accountId: string
+  folder?: string
+  dateSince?: string
+  dateUntil?: string
+  previewLimit?: number
+}
+
 export type ConnectionTestInput = {
   preset: ProviderPresetId
   host: string
@@ -432,6 +440,8 @@ export type ConnectionTestInput = {
   dateUntil?: string
   previewLimit?: number
 }
+
+export type ConnectionTestRequestInput = ConnectionTestInput | AccountDiagnosticInput
 
 export type ConnectionTestResult = {
   ok: boolean
@@ -456,10 +466,337 @@ export type ConnectionTestResult = {
   testedAt: string
 }
 
+export type DiagnosticSummaryDto = {
+  ok: boolean
+  tlsMode: TlsMode
+  latencyMs: number
+  exists: number | null
+  uidValidity: number | null
+  uidNext: number | null
+  idleSupported: boolean | null
+  recommendedMode: 'idle' | 'poll' | null
+  recommendedModeReason: string | null
+  idHandshakeStatus: DiagnosticIdHandshake['status']
+  dateRangeStatus: 'not_requested' | 'complete' | 'incomplete'
+  dateRangeMatchCount: number | null
+  errorCode: DiagnosticErrorCode | null
+  errorSummary: string | null
+  testedAt: string
+}
+
+export type EffectiveModeReasonDto =
+  | 'detecting'
+  | 'server_supports_idle'
+  | 'server_no_idle'
+  | 'multi_folder_poll'
+  | 'idle_rejected'
+  | 'configured_poll'
+  | 'manual_only'
+  | 'no_enabled_folders'
+  | 'disabled'
+
+export type AccountRuntimeStateDto =
+  | 'stopped'
+  | 'connecting'
+  | 'authenticating'
+  | 'examining'
+  | 'ready'
+  | 'idling'
+  | 'polling'
+  | 'reconnecting'
+  | 'auth_failed'
+
+export type AccountStatusSummaryDto = {
+  accountId: string
+  label: string
+  enabled: boolean
+  syncMode: SyncMode
+  effectiveMode: EffectiveSyncMode
+  effectiveModeReason: EffectiveModeReasonDto
+  effectiveModeLabel: string
+  state: AccountRuntimeStateDto
+  watchedFolderCount: number
+  idleSupported: boolean | null
+  attempt: number
+  lastCheckAt: string | null
+  lastSuccessAt: string | null
+  nextRetryAt: string | null
+  errorSummary: string | null
+}
+
+export type AccountSummaryDto = {
+  id: string
+  label: string
+  enabled: boolean
+  preset: ProviderPresetId
+  tlsMode: TlsMode
+  sendImapId: boolean
+  syncMode: SyncMode
+  pollIntervalMinutes: number
+  folderCount: number
+  enabledFolderCount: number
+  folders: FolderConfig[]
+  hasProxy: boolean
+  runtime: AccountStatusSummaryDto | null
+}
+
+export type AccountPageDto = {
+  items: AccountSummaryDto[]
+  total: number
+  nextCursor: string | null
+  configRevision: number
+  truncatedByBudget?: boolean
+}
+
+export type RuleDto = {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  accountId: string
+  folderIds: string[]
+  allowedSenders: string[]
+  blockedSenders: string[]
+  matchMode: 'all' | 'any'
+  conditions: MatchCondition[]
+  archiveProfileId: string
+  markAsRead: boolean
+  target: Phase2DispatchTarget
+}
+
+export type RulePageDto = {
+  items: RuleDto[]
+  total: number
+  nextCursor: string | null
+  configRevision: number
+  truncatedByBudget?: boolean
+}
+
+export type ArchiveProfileDto = {
+  id: string
+  name: string
+  rootDirectory: string
+  subdirectoryTemplate: string
+  extractLinks: boolean
+  saveInlineParts: boolean
+  maxMessageBytes: number
+}
+
+export type ArchiveProfileListDto = {
+  items: ArchiveProfileDto[]
+  configRevision: number
+  truncatedByBudget?: boolean
+}
+
+export type RecordSummaryDto = {
+  id: string
+  archiveId: string
+  accountId: string | null
+  ruleId: string
+  targetKind: DispatchTargetKind
+  targetSummary: string
+  status: DispatchStatus
+  markAsReadStatus: MarkAsReadStatus
+  truncated: boolean
+  attempt: number
+  parentRecordId: string | null
+  errorCode: string | null
+  errorSummary: string | null
+  markAsReadErrorSummary: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export type RecordPageDto = {
+  items: RecordSummaryDto[]
+  total: number
+  nextCursor: string | null
+  truncatedByBudget?: boolean
+}
+
+export type RecordDetailDto = RecordSummaryDto & {
+  archiveDir: string
+  metaPath: string
+  folderId: string | null
+  uidValidity: number | null
+  uid: number | null
+  receiptId: string | null
+  hasRetryRequestId: boolean
+  canRedispatch: boolean
+  isUncertain: boolean
+  targetSnapshot: Phase2DispatchTarget | null
+}
+
+export type JobKind = 'check_now' | 'backfill'
+export type JobStatus = 'queued' | 'running' | 'completed' | 'incomplete' | 'failed' | 'aborted'
+
+export type JobSnapshotDto = {
+  jobId: string
+  kind: JobKind
+  accountId: string
+  status: JobStatus
+  processedCount: number
+  archivedCount: number
+  dispatchedCount: number
+  skippedDuplicateCount: number
+  failedCount: number
+  summary: string
+  errorSummary: string | null
+  startedAt: string
+  updatedAt: string
+  finishedAt: string | null
+}
+
 export type RouterSnapshot = {
   protocolVersion: typeof PROTOCOL_VERSION
   pluginVersion: typeof PLUGIN_VERSION
+  configRevision: number
   secretProtection: SecretProtectionStatus
+  workerState: 'running' | 'idle' | 'error' | 'stopping'
   configuredAccountsCount: number
-  lastDiagnostic: ConnectionTestResult | null
+  enabledAccountsCount: number
+  errorAccountsCount: number
+  rulesCount: number
+  archiveProfilesCount: number
+  accounts: AccountStatusSummaryDto[]
+  activeJobs: JobSnapshotDto[]
+  lastDiagnostic: DiagnosticSummaryDto | null
+  configWarning: string | null
+  updatedAt: string
+  degraded?: boolean
 }
+
+export type RecordsChangedEvent = {
+  reason: 'updated' | 'recovered' | 'redispatched' | 'job_finished'
+  recordId?: string
+  accountId?: string
+  updatedAt: string
+}
+
+export type CopyArchivePathResult = {
+  copied: boolean
+  path: string | null
+  reason?: 'not_found' | 'clipboard_unavailable' | 'invalid_input'
+}
+
+export type SaveAccountRequest = {
+  expectedRevision: number
+  account: {
+    id: string
+    label: string
+    enabled: boolean
+    preset: ProviderPresetId
+    host: string
+    port: number
+    tlsMode: TlsMode
+    username: string
+    sendImapId: boolean
+    syncMode: SyncMode
+    pollIntervalMinutes: number
+    folders: FolderConfig[]
+    proxy?: {
+      protocol: ProxyProtocol
+      host: string
+      port: number
+    }
+  }
+  password?: string
+  proxyAuth?: {
+    username: string
+    password: string
+  } | null
+  clearProxyAuth?: boolean
+}
+
+export type SaveAccountResult =
+  | {
+      status: 'saved'
+      configRevision: number
+      account: AccountEditDto
+    }
+  | {
+      status: 'conflict'
+      currentRevision: number
+      message: string
+    }
+  | {
+      status: 'reauth_required' | 'keyring_unavailable' | 'validation_failed'
+      message: string
+      errors?: string[]
+    }
+
+export type SaveRuleRequest = {
+  expectedRevision: number
+  rule: {
+    id: string
+    name: string
+    enabled: boolean
+    priority: number
+    accountId: string
+    folderIds: string[]
+    allowedSenders: string[]
+    blockedSenders: string[]
+    matchMode: 'all' | 'any'
+    conditions: MatchCondition[]
+    archiveProfileId: string
+    markAsRead: boolean
+    target: DispatchTarget
+  }
+  emptyConditionConfirmation?: {
+    digest: string
+    revision: number
+  }
+}
+
+export type SaveRuleResult =
+  | {
+      status: 'saved'
+      configRevision: number
+      rule: RuleDto
+    }
+  | {
+      status: 'confirmation_required'
+      digest: string
+      revision: number
+      message: string
+    }
+  | {
+      status: 'conflict'
+      currentRevision: number
+      message: string
+    }
+  | {
+      status: 'validation_failed'
+      message: string
+      errors: string[]
+    }
+
+export type SimpleMutationResult =
+  | {
+      status: 'ok'
+      configRevision: number
+      removedRuleIds?: string[]
+    }
+  | {
+      status: 'conflict'
+      currentRevision: number
+      message: string
+    }
+  | {
+      status: 'in_use' | 'not_found' | 'validation_failed'
+      message: string
+      errors?: string[]
+    }
+
+export type RedispatchResult =
+  | {
+      status: 'accepted' | 'failed' | 'uncertain' | 'skipped'
+      recordId: string
+      parentRecordId: string
+      errorSummary: string | null
+    }
+  | {
+      status: 'rejected'
+      reason: 'not_found' | 'in_flight' | 'archive_missing' | 'profile_missing' | 'invalid_input' | 'confirmation_required'
+      message: string
+    }
