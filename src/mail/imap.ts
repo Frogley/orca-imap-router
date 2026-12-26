@@ -25,6 +25,7 @@ import {
 } from './bodystructure.ts'
 import {
   bytesToBinaryString,
+  classifyMimePart,
   decodeBodyPartBytes,
   htmlToPlainText,
   parseEmail,
@@ -134,6 +135,8 @@ export type MailSummary = {
   sizeBytes: number | null
   structureStatus: 'available' | 'unknown'
   parts: MailPartSummary[]
+  /** Distinguishes fetched headers (even if From/Subject are blank) from missing header literals. */
+  headersPresent?: boolean
 }
 
 export type ImapIdleResult = 'new_mail' | 'timeout' | 'aborted'
@@ -369,21 +372,34 @@ function detectLiteralKind(contextText: string): 'header' | 'body' | 'part' | 'm
 const SAFE_PART_SECTION_RE = /^[1-9]\d*(?:\.[1-9]\d*)*$/
 const DEFAULT_MAX_PART_BYTES = 512 * 1024
 
-function selectTextBodyCandidateParts(parts: readonly MailPartSummary[]): MailPartSummary[] {
+function selectTextBodyCandidateParts(parts: readonly MailPartSummary[]): {
+  candidates: MailPartSummary[]
+  skippedBodyPart: boolean
+} {
   const nestedMessageIds = parts
-    .filter((p) => p.contentType === 'message/rfc822')
+    .filter((p) => p.contentType.toLowerCase() === 'message/rfc822')
     .map((p) => p.partId)
-  return parts.filter((part) => {
-    if (part.contentType !== 'text/plain' && part.contentType !== 'text/html') return false
-    if (part.disposition === 'attachment') return false
-    if (part.contentId !== null || part.filename) return false
-    if (!SAFE_PART_SECTION_RE.test(part.partId)) return false
-    // Skip text parts nested inside attached message/rfc822 items.
+  const candidates: MailPartSummary[] = []
+  let skippedBodyPart = false
+  for (const part of parts) {
+    // Skip parts nested inside attached message/rfc822 items.
     if (nestedMessageIds.some((parentId) => part.partId.startsWith(`${parentId}.`))) {
-      return false
+      continue
     }
-    return true
-  })
+    const kind = classifyMimePart({
+      contentType: part.contentType,
+      disposition: part.disposition,
+      contentId: part.contentId,
+      filename: part.filename
+    })
+    if (kind !== 'body') continue
+    if (!SAFE_PART_SECTION_RE.test(part.partId)) {
+      skippedBodyPart = true
+      continue
+    }
+    candidates.push(part)
+  }
+  return { candidates, skippedBodyPart }
 }
 
 export class ImapClient {
@@ -1136,7 +1152,8 @@ export class ImapClient {
             parts:
               attrs.bodyStructure.structureStatus === 'available'
                 ? attrs.bodyStructure.parts
-                : (prev?.parts ?? [])
+                : (prev?.parts ?? []),
+            headersPresent: header !== null ? true : (prev?.headersPresent ?? false)
           })
         }
       }
@@ -1234,7 +1251,11 @@ export class ImapClient {
       let bodyTruncated = false
       let fetchedAnyCandidate = false
 
-      const candidates = selectTextBodyCandidateParts(parts)
+      const { candidates, skippedBodyPart } = selectTextBodyCandidateParts(parts)
+      if (skippedBodyPart) {
+        bodyTruncated = true
+        warnings.push('body_part_skipped_unsafe_section')
+      }
       for (const part of candidates) {
         if (remaining <= 0) {
           bodyTruncated = true

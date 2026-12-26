@@ -290,4 +290,179 @@ test('redispatches strictly from local mail-meta.json without altering original 
     () => redispatchArchive({ recordId: 'rec-in-flight', archiveRoot: root }, { store, cli }),
     /in-flight/
   )
+
+  // M16: unsupported target must NOT overwrite an already accepted record.
+  await assert.rejects(
+    () =>
+      dispatchArchive(
+        {
+          archiveId: archived.archiveId,
+          archiveDir: archived.archiveDir,
+          metaPath: archived.metaPath,
+          meta: archived.meta,
+          ruleId: 'rule-1',
+          target: { id: 't-wh', kind: 'webhook', endpointRef: 'e', signingSecretRef: 's' },
+          existingRecordId: replayed.id
+        },
+        { store, cli }
+      ),
+    /refusing duplicate dispatch/
+  )
+  assert.equal((await store.getDispatchRecord(replayed.id))?.status, 'accepted')
+
+  // M16: real concurrent redispatch while first dispatch holds the lock inside `notify`.
+  let releaseNotify!: () => void
+  let notifyCount = 0
+  const notifyEntered = new Promise<void>((resolve) => {
+    setTimeout(() => resolve(), 0)
+  })
+  const firstPending = dispatchArchive(
+    {
+      archiveId: archived.archiveId,
+      archiveDir: archived.archiveDir,
+      metaPath: archived.metaPath,
+      meta: archived.meta,
+      ruleId: 'rule-1',
+      target: { id: 't-local', kind: 'local', notify: true },
+      existingRecordId: 'rec-live-concurrent'
+    },
+    {
+      store,
+      cli,
+      notify: () =>
+        new Promise((resolve) => {
+          notifyCount += 1
+          releaseNotify = () => resolve({ delivered: true })
+        })
+    }
+  )
+  await notifyEntered
+  await assert.rejects(
+    () => redispatchArchive({ recordId: 'rec-live-concurrent', archiveRoot: root }, { store, cli }),
+    /currently sending|in-flight/
+  )
+  releaseNotify()
+  const finishedConcurrent = await firstPending
+  assert.equal(finishedConcurrent.status, 'accepted')
+  assert.equal(notifyCount, 1)
+
+  // N04: redispatching a truncated archive keeps explicit unread reason.
+  const truncBundle = await archiveMessage({
+    profile: {
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      id: 'prof-trunc',
+      name: 'Default',
+      rootDirectory: root,
+      subdirectoryTemplate: DEFAULT_SUBDIRECTORY_TEMPLATE,
+      extractLinks: false,
+      saveInlineParts: false,
+      maxMessageBytes: DEFAULT_MAX_MESSAGE_BYTES
+    },
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 10, uid: 99 },
+    matchedRuleId: 'rule-1',
+    header: {
+      uid: 99,
+      messageId: '<t99@example.invalid>',
+      subject: 'Truncated Mail',
+      fromName: 'Sender',
+      fromAddress: 'sender@example.invalid',
+      date: '2026-12-26T00:00:00Z',
+      rawHeaders: {}
+    },
+    plainText: 'partial',
+    truncated: true,
+    truncationReason: 'Too large'
+  })
+  const truncParent = await dispatchArchive(
+    {
+      archiveId: truncBundle.archiveId,
+      archiveDir: truncBundle.archiveDir,
+      metaPath: truncBundle.metaPath,
+      meta: truncBundle.meta,
+      ruleId: 'rule-1',
+      target: { id: 't-local', kind: 'local', notify: true }
+    },
+    { store, cli, notify: async () => ({ delivered: true }) }
+  )
+  const truncChild = await redispatchArchive(
+    { recordId: truncParent.id, archiveRoot: root },
+    { store, cli, notify: async () => ({ delivered: true }) }
+  )
+  assert.equal(truncChild.markAsReadStatus, 'skipped')
+  assert.ok(truncChild.markAsReadError?.includes('O3'))
+})
+
+test('M19 cancels dispatch before invoking notify when signal aborts right after persisting sending', async () => {
+  const root = path.join(process.cwd(), '.test-artifacts', 'phase2', `dispatch-m19-${Date.now()}-${randomUUID().slice(0, 8)}`)
+  await fs.mkdir(root, { recursive: true })
+  const store = createStore()
+  const cli: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      throw new Error('should not call cli')
+    }
+  }
+  const bundle = await archiveMessage({
+    profile: {
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      id: 'prof-m19',
+      name: 'Default',
+      rootDirectory: root,
+      subdirectoryTemplate: DEFAULT_SUBDIRECTORY_TEMPLATE,
+      extractLinks: false,
+      saveInlineParts: false,
+      maxMessageBytes: DEFAULT_MAX_MESSAGE_BYTES
+    },
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 12, uid: 1 },
+    matchedRuleId: 'rule-1',
+    header: {
+      uid: 1,
+      messageId: '<m19@example.invalid>',
+      subject: 'Abort After Sending',
+      fromName: 'Sender',
+      fromAddress: 'sender@example.invalid',
+      date: '2026-12-26T00:00:00Z',
+      rawHeaders: {}
+    },
+    plainText: 'hello'
+  })
+
+  const ac = new AbortController()
+  const origUpdate = store.updateDispatchRecord.bind(store)
+  store.updateDispatchRecord = async (recordId, updater) => {
+    const updated = await origUpdate(recordId, updater)
+    if (updated.status === 'sending') {
+      ac.abort()
+    }
+    return updated
+  }
+
+  let notifyCalled = 0
+  const result = await dispatchArchive(
+    {
+      archiveId: bundle.archiveId,
+      archiveDir: bundle.archiveDir,
+      metaPath: bundle.metaPath,
+      meta: bundle.meta,
+      ruleId: 'rule-1',
+      target: { id: 't-local', kind: 'local', notify: true },
+      signal: ac.signal
+    },
+    {
+      store,
+      cli,
+      notify: async () => {
+        notifyCalled += 1
+        return { delivered: true }
+      }
+    }
+  )
+  assert.equal(notifyCalled, 0)
+  assert.equal(result.status, 'failed')
+  assert.equal(result.errorCode, 'dispatch_aborted')
 })

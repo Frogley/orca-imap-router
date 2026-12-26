@@ -30,6 +30,7 @@ import {
   type DispatchRecord,
   type DispatchStatus,
   type MigrationState,
+  type Phase2DispatchTarget,
   type ProcessedShard,
   type ProcessedShardEntry,
   type ProcessedShardIndex,
@@ -192,6 +193,8 @@ export type ArchiveIntentRecord = {
   dateIso: string
   archiveDir?: string
   metaPath?: string
+  targetSnapshot?: Phase2DispatchTarget
+  markAsRead?: boolean
   createdAt: string
 }
 
@@ -990,7 +993,17 @@ export class RouterStore {
         `Processed shard "${match.key}" referenced by index is missing`
       )
     }
-    return shard.entries[String(uid)] ?? null
+    const entry = shard.entries[String(uid)] ?? null
+    if (entry) {
+      const expectedKey = `${accountId}:${folderId}:${uidValidity}:${uid}`
+      if (entry.key !== expectedKey) {
+        throw new StoreError(
+          'storage_corrupt',
+          `Processed shard entry key mismatch for UID ${uid} in "${match.key}"`
+        )
+      }
+    }
+    return entry
   }
 
   async putProcessedEntry(
@@ -1027,6 +1040,11 @@ export class RouterStore {
             'storage_limit',
             `Single processed entry exceeds maxShardBytes (${this.maxShardBytes})`
           )
+        }
+        // M21: never overwrite an unindexed existing shard with unsupported newer schemaVersion.
+        const existingShardRaw = await this.storage.get(key)
+        if (existingShardRaw !== null && existingShardRaw !== undefined) {
+          this.parseVersionedObject(existingShardRaw, key)
         }
         await this.storage.set(key, shard)
         const nextRanges = [...index.ranges, { start: rangeStart, end: rangeEnd, key }].sort(
@@ -1104,6 +1122,13 @@ export class RouterStore {
       }
 
       const splitShards = splitRecursively(target.start, target.end, nextEntries)
+      // M21: verify every target child shard key does not hold an unsupported newer schemaVersion.
+      for (const piece of splitShards) {
+        const existingChildRaw = await this.storage.get(piece.key)
+        if (existingChildRaw !== null && existingChildRaw !== undefined) {
+          this.parseVersionedObject(existingChildRaw, piece.key)
+        }
+      }
       for (const piece of splitShards) {
         await this.storage.set(piece.key, piece.shard)
       }
@@ -1300,22 +1325,108 @@ export class RouterStore {
   }
 
   /**
-   * Recover in-flight `sending` records after a crash directly from primary record keys
-   * (never trusting a potentially stale index) and repair missing/outdated index entries.
+   * Recover in-flight `sending` records in O(N) using a single scan of primary records and index pages.
+   * Only writes dirty index pages (0 redundant writes when all records are healthy and indexed).
+   * Skips any record id in `options.activeSendingIds` so live concurrent dispatches are never clobbered.
    */
-  async recoverInFlightRecords(): Promise<{ recoveredIds: string[]; migration: MigrationState }> {
-    const existingMigration = await this.storage.get(STORAGE_KEYS.migration)
-    if (existingMigration !== null && existingMigration !== undefined) {
-      this.parseVersionedObject(existingMigration, STORAGE_KEYS.migration)
+  async recoverInFlightRecords(options?: {
+    activeSendingIds?: ReadonlySet<string>
+  }): Promise<{ recoveredIds: string[]; repairedIndexCount: number; migration: MigrationState }> {
+    const existingMigrationRaw = await this.storage.get(STORAGE_KEYS.migration)
+    if (existingMigrationRaw !== null && existingMigrationRaw !== undefined) {
+      this.parseVersionedObject(existingMigrationRaw, STORAGE_KEYS.migration)
     }
 
     const allKeys = await this.storage.keys()
-    const recordKeys = allKeys.filter(
-      (key) =>
-        key.startsWith(STORAGE_KEYS.dispatchPrefix) &&
-        !key.startsWith(STORAGE_KEYS.dispatchIndexPrefix)
-    )
+    const indexPageNums: number[] = []
+    const recordKeys: string[] = []
+    for (const key of allKeys) {
+      if (key.startsWith(STORAGE_KEYS.dispatchIndexPrefix)) {
+        const suffix = key.slice(STORAGE_KEYS.dispatchIndexPrefix.length)
+        if (/^(?:0|[1-9]\d*)$/.test(suffix)) indexPageNums.push(Number(suffix))
+      } else if (key.startsWith(STORAGE_KEYS.dispatchPrefix)) {
+        recordKeys.push(key)
+      }
+    }
+    indexPageNums.sort((a, b) => a - b)
+
+    const loadedPages = new Map<number, DispatchIndexPage>()
+    const indexLocById = new Map<string, { pageNum: number; idx: number; entry: DispatchIndexEntry }>()
+    for (const pageNum of indexPageNums) {
+      const page = await this.loadDispatchIndexPageUnsafe(pageNum)
+      loadedPages.set(pageNum, page)
+      page.entries.forEach((entry, idx) => {
+        indexLocById.set(entry.id, { pageNum, idx, entry })
+      })
+    }
+
+    const dirtyPages = new Set<number>()
     const recoveredIds: string[] = []
+    let repairedIndexCount = 0
+    const nowIso = this.nowIso()
+
+    const stageIndexUpdate = (record: DispatchRecord) => {
+      const nextEntry: DispatchIndexEntry = {
+        id: record.id,
+        archiveId: record.archiveId,
+        accountId: record.accountId ?? null,
+        ruleId: record.ruleId,
+        status: record.status,
+        truncated: Boolean(record.truncated),
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt
+      }
+      const existing = indexLocById.get(record.id)
+      if (existing) {
+        const prev = existing.entry
+        const matches =
+          prev.archiveId === nextEntry.archiveId &&
+          prev.accountId === nextEntry.accountId &&
+          prev.ruleId === nextEntry.ruleId &&
+          prev.status === nextEntry.status &&
+          prev.truncated === nextEntry.truncated &&
+          prev.createdAt === nextEntry.createdAt &&
+          prev.updatedAt === nextEntry.updatedAt
+        if (matches) return
+        const page = loadedPages.get(existing.pageNum)!
+        page.entries[existing.idx] = nextEntry
+        page.updatedAt = nowIso
+        existing.entry = nextEntry
+        dirtyPages.add(existing.pageNum)
+        repairedIndexCount += 1
+        return
+      }
+      let targetPageNum =
+        indexPageNums.length > 0 ? indexPageNums[indexPageNums.length - 1] : 0
+      let targetPage = loadedPages.get(targetPageNum)
+      if (!targetPage) {
+        targetPage = {
+          schemaVersion: STORAGE_SCHEMA_VERSION,
+          page: targetPageNum,
+          entries: [],
+          updatedAt: nowIso
+        }
+        loadedPages.set(targetPageNum, targetPage)
+        indexPageNums.push(targetPageNum)
+      } else if (targetPage.entries.length >= this.dispatchIndexPageSize) {
+        targetPageNum += 1
+        targetPage = {
+          schemaVersion: STORAGE_SCHEMA_VERSION,
+          page: targetPageNum,
+          entries: [],
+          updatedAt: nowIso
+        }
+        loadedPages.set(targetPageNum, targetPage)
+        indexPageNums.push(targetPageNum)
+      }
+      const idx = targetPage.entries.length
+      targetPage.entries.push(nextEntry)
+      targetPage.updatedAt = nowIso
+      indexLocById.set(record.id, { pageNum: targetPageNum, idx, entry: nextEntry })
+      dirtyPages.add(targetPageNum)
+      repairedIndexCount += 1
+    }
+
     for (const key of recordKeys) {
       const raw = await this.storage.get(key)
       if (raw === null || raw === undefined) continue
@@ -1329,32 +1440,51 @@ export class RouterStore {
         )
       }
       let current = checked.value
-      if (current.status === 'sending') {
-        current = await this.updateDispatchRecord(current.id, (rec) => {
-          if (rec.status !== 'sending') return rec
-          return {
-            ...rec,
-            status: 'uncertain',
-            errorCode: 'dispatch_uncertain',
-            error: 'Interrupted while sending; manual verification required before re-dispatch.'
+      if (current.status === 'sending' && !options?.activeSendingIds?.has(current.id)) {
+        let converted = false
+        await this.withRecordLock(current.id, async () => {
+          const latest = await this.getDispatchRecord(current.id)
+          if (!latest || latest.status !== 'sending' || options?.activeSendingIds?.has(latest.id)) {
+            return
           }
+          const updated = {
+            ...latest,
+            status: 'uncertain' as const,
+            errorCode: 'dispatch_uncertain',
+            error: 'Interrupted while sending; manual verification required before re-dispatch.',
+            updatedAt: nowIso
+          }
+          await this.storage.set(formatDispatchRecordKey(latest.id), updated)
+          current = updated
+          converted = true
         })
-        if (current.status === 'uncertain') recoveredIds.push(current.id)
-      } else {
-        // Repair index if the previous write crashed between record and index update.
-        await this.upsertDispatchIndexEntry(current)
+        if (converted) recoveredIds.push(current.id)
+      }
+      stageIndexUpdate(current)
+    }
+
+    for (const pageNum of dirtyPages) {
+      const page = loadedPages.get(pageNum)
+      if (page) {
+        await this.storage.set(formatDispatchIndexPageKey(pageNum), page)
       }
     }
 
-    const migration: MigrationState = {
-      schemaVersion: STORAGE_SCHEMA_VERSION,
-      lastRecoveredAt: this.nowIso(),
-      note:
-        recoveredIds.length > 0
-          ? `Converted ${recoveredIds.length} interrupted sending record(s) to uncertain.`
-          : null
+    const migration: MigrationState =
+      recoveredIds.length === 0 && repairedIndexCount === 0 && existingMigrationRaw !== null && existingMigrationRaw !== undefined
+        ? (existingMigrationRaw as MigrationState)
+        : {
+            schemaVersion: STORAGE_SCHEMA_VERSION,
+            lastRecoveredAt: nowIso,
+            note:
+              recoveredIds.length > 0
+                ? `Converted ${recoveredIds.length} interrupted sending record(s) to uncertain.`
+                : null
+          }
+
+    if (recoveredIds.length > 0 || repairedIndexCount > 0 || existingMigrationRaw === null || existingMigrationRaw === undefined) {
+      await this.storage.set(STORAGE_KEYS.migration, migration)
     }
-    await this.storage.set(STORAGE_KEYS.migration, migration)
-    return { recoveredIds, migration }
+    return { recoveredIds, repairedIndexCount, migration }
   }
 }

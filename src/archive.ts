@@ -245,14 +245,62 @@ async function ensureRootDirectorySafe(rootDirectory: string): Promise<string> {
   return fs.realpath(resolvedRoot)
 }
 
+const MAX_MAIL_META_BYTES = 1024 * 1024
+
+type DirIdentity = {
+  dev: number | bigint
+  ino: number | bigint
+}
+
+async function assertDirIdentity(
+  realRoot: string,
+  dirPath: string,
+  expected: DirIdentity,
+  label: string
+): Promise<void> {
+  await assertNoSymlinkInside(realRoot, dirPath)
+  const st = await fs.lstat(dirPath).catch(() => null)
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+    throw new ArchiveError('symlink_escape', `${label} is missing or replaced by a non-directory`)
+  }
+  if (st.dev !== expected.dev || st.ino !== expected.ino) {
+    throw new ArchiveError('symlink_escape', `${label} identity (dev/ino) changed unexpectedly`)
+  }
+}
+
+async function safeReadMailMetaJson(realRoot: string, metaPath: string): Promise<MailMetaV1> {
+  await assertNoSymlinkInside(realRoot, metaPath)
+  const st = await fs.lstat(metaPath).catch(() => null)
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new ArchiveError('archive_corrupt', 'mail-meta.json is missing or not a regular file')
+  }
+  if (st.size > MAX_MAIL_META_BYTES) {
+    throw new ArchiveError('archive_corrupt', `mail-meta.json exceeded ${MAX_MAIL_META_BYTES} bytes limit`)
+  }
+  const raw = await fs.readFile(metaPath, 'utf8')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new ArchiveError('archive_corrupt', 'mail-meta.json is not valid JSON')
+  }
+  const checked = validateMailMetaV1(parsed)
+  if (!checked.ok) {
+    throw new ArchiveError('archive_corrupt', `Invalid mail-meta.json: ${checked.errors.join('; ')}`)
+  }
+  return checked.value
+}
+
 async function verifyBundleContents(
   realRoot: string,
   archiveDir: string,
-  meta: MailMetaV1
+  meta: MailMetaV1,
+  expectedBodies?: { plainText?: string | null; html?: string | null }
 ): Promise<void> {
   const verifyFile = async (
     rel: string | null,
-    expected?: { sizeBytes: number; sha256: string }
+    expected?: { sizeBytes: number; sha256: string },
+    expectedText?: string | null
   ) => {
     if (!rel) return
     if (!isSafeRelativePath(rel)) {
@@ -272,11 +320,22 @@ async function verifyBundleContents(
       if (sha256Hex(bytes) !== expected.sha256) {
         throw new ArchiveError('archive_corrupt', `Archive file SHA-256 mismatch: ${rel}`)
       }
+    } else if (expectedText !== undefined && expectedText !== null) {
+      const expectedBytes = Buffer.from(expectedText, 'utf8')
+      if (st.size !== expectedBytes.byteLength) {
+        throw new ArchiveError('archive_corrupt', `Archive body size mismatch: ${rel}`)
+      }
+      const actualBytes = await fs.readFile(abs)
+      if (sha256Hex(actualBytes) !== sha256Hex(expectedBytes)) {
+        throw new ArchiveError('archive_corrupt', `Archive body content mismatch: ${rel}`)
+      }
+    } else if (st.size === 0) {
+      throw new ArchiveError('archive_corrupt', `Archive body file unexpectedly empty: ${rel}`)
     }
   }
 
-  await verifyFile(meta.body.plainTextPath)
-  await verifyFile(meta.body.htmlPath)
+  await verifyFile(meta.body.plainTextPath, undefined, expectedBodies?.plainText)
+  await verifyFile(meta.body.htmlPath, undefined, expectedBodies?.html)
   for (const att of meta.attachments) {
     await verifyFile(att.relativePath, { sizeBytes: att.sizeBytes, sha256: att.sha256 })
   }
@@ -333,7 +392,8 @@ async function tryLoadExistingBundle(
   realRoot: string,
   candidateDir: string,
   expectedArchiveId: string,
-  expectedSource: ArchiveSourceIdentity
+  expectedSource: ArchiveSourceIdentity,
+  expectedBodies?: { plainText?: string | null; html?: string | null }
 ): Promise<
   | { state: 'missing' }
   | { state: 'reuse'; meta: MailMetaV1; metaPath: string }
@@ -355,24 +415,16 @@ async function tryLoadExistingBundle(
     return { state: 'corrupt', reason: 'Target archive path exists and is not a directory' }
   }
   const metaPath = path.join(candidateDir, 'mail-meta.json')
-  await assertNoSymlinkInside(realRoot, metaPath)
-  let raw: string
+  let existing: MailMetaV1
   try {
-    raw = await fs.readFile(metaPath, 'utf8')
-  } catch {
-    return { state: 'corrupt', reason: 'Existing directory is missing readable mail-meta.json' }
+    existing = await safeReadMailMetaJson(realRoot, metaPath)
+  } catch (err) {
+    if (err instanceof ArchiveError && err.code === 'symlink_escape') throw err
+    return {
+      state: 'corrupt',
+      reason: err instanceof Error ? err.message : 'Existing mail-meta.json unreadable'
+    }
   }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return { state: 'corrupt', reason: 'Existing mail-meta.json is not valid JSON' }
-  }
-  const checked = validateMailMetaV1(parsed)
-  if (!checked.ok) {
-    return { state: 'corrupt', reason: `Existing mail-meta.json invalid: ${checked.errors.join('; ')}` }
-  }
-  const existing = checked.value
   if (existing.archiveId === expectedArchiveId) {
     const sameSource =
       existing.source.accountId === expectedSource.accountId &&
@@ -384,7 +436,7 @@ async function tryLoadExistingBundle(
     }
     // Reuse only after full integrity verification (bodies, attachments, sizes, SHA-256, no symlinks).
     try {
-      await verifyBundleContents(realRoot, candidateDir, existing)
+      await verifyBundleContents(realRoot, candidateDir, existing, expectedBodies)
     } catch (err) {
       return {
         state: 'corrupt',
@@ -407,14 +459,15 @@ async function resolveTargetDirectory(
   realRoot: string,
   baseRelDir: string,
   archiveId: string,
-  source: ArchiveSourceIdentity
+  source: ArchiveSourceIdentity,
+  expectedBodies?: { plainText?: string | null; html?: string | null }
 ): Promise<
   | { kind: 'reuse'; archiveDir: string; metaPath: string; meta: MailMetaV1 }
   | { kind: 'create'; archiveDir: string; relDir: string }
 > {
   // Perform case-insensitive sibling collision check on the parent directory once it exists.
   const baseAbs = path.join(realRoot, ...baseRelDir.split('/'))
-  const existing = await tryLoadExistingBundle(realRoot, baseAbs, archiveId, source)
+  const existing = await tryLoadExistingBundle(realRoot, baseAbs, archiveId, source, expectedBodies)
   if (existing.state === 'reuse') {
     return { kind: 'reuse', archiveDir: baseAbs, metaPath: existing.metaPath, meta: existing.meta }
   }
@@ -432,7 +485,7 @@ async function resolveTargetDirectory(
         return { kind: 'create', archiveDir: baseAbs, relDir: baseRelDir }
       }
       const ciAbs = path.join(parentDir, ciHit)
-      const ciCheck = await tryLoadExistingBundle(realRoot, ciAbs, archiveId, source)
+      const ciCheck = await tryLoadExistingBundle(realRoot, ciAbs, archiveId, source, expectedBodies)
       if (ciCheck.state === 'reuse') {
         return { kind: 'reuse', archiveDir: ciAbs, metaPath: ciCheck.metaPath, meta: ciCheck.meta }
       }
@@ -451,7 +504,7 @@ async function resolveTargetDirectory(
   for (let suffix = 2; suffix < 10_000; suffix++) {
     const candidateRel = appendSuffixToRelativeDir(baseRelDir, suffix)
     const candidateAbs = path.join(realRoot, ...candidateRel.split('/'))
-    const checked = await tryLoadExistingBundle(realRoot, candidateAbs, archiveId, source)
+    const checked = await tryLoadExistingBundle(realRoot, candidateAbs, archiveId, source, expectedBodies)
     if (checked.state === 'reuse') {
       return { kind: 'reuse', archiveDir: candidateAbs, metaPath: checked.metaPath, meta: checked.meta }
     }
@@ -570,7 +623,10 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
     archiveId
   })
 
-  const resolution = await resolveTargetDirectory(realRoot, baseRelDir, archiveId, input.source)
+  const resolution = await resolveTargetDirectory(realRoot, baseRelDir, archiveId, input.source, {
+    plainText,
+    html
+  })
   if (resolution.kind === 'reuse') {
     return {
       archiveId,
@@ -590,24 +646,32 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
   const tmpName = `.tmp-${computeShortId(archiveId)}-${randomBytes(6).toString('hex')}`
   const tmpDir = path.join(realRoot, tmpName)
   await fs.mkdir(tmpDir, { mode: 0o700 })
+  const tmpStat = await fs.lstat(tmpDir)
+  if (tmpStat.isSymbolicLink() || !tmpStat.isDirectory()) {
+    throw new ArchiveError('symlink_escape', 'Created temporary archive directory failed validation')
+  }
+  const tmpIdentity: DirIdentity = { dev: tmpStat.dev, ino: tmpStat.ino }
 
   const hooks = input.hooks
   let plainTextPath: string | null = null
   let htmlPath: string | null = null
 
-  if (plainText !== null) {
+  if (plainText !== null && plainText.length > 0) {
     plainTextPath = 'body.txt'
     const filePath = path.join(tmpDir, plainTextPath)
     if (hooks?.beforeWriteBody) await hooks.beforeWriteBody(filePath)
+    await assertDirIdentity(realRoot, tmpDir, tmpIdentity, 'Temporary archive directory')
     await writeFileExclusiveSynced(filePath, Buffer.from(plainText, 'utf8'))
   }
-  if (html !== null) {
+  if (html !== null && html.length > 0) {
     htmlPath = 'body.html'
     const filePath = path.join(tmpDir, htmlPath)
     if (hooks?.beforeWriteBody) await hooks.beforeWriteBody(filePath)
+    await assertDirIdentity(realRoot, tmpDir, tmpIdentity, 'Temporary archive directory')
     await writeFileExclusiveSynced(filePath, Buffer.from(html, 'utf8'))
   }
 
+  await assertDirIdentity(realRoot, tmpDir, tmpIdentity, 'Temporary archive directory')
   const attachmentMeta = parsed
     ? ((await writeBinaryParts(
         tmpDir,
@@ -680,14 +744,16 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
   const serializedMeta = serializeMailMetaV1(meta)
   const tmpMetaPath = path.join(tmpDir, 'mail-meta.json')
   if (hooks?.beforeWriteMeta) await hooks.beforeWriteMeta(tmpMetaPath)
+  await assertDirIdentity(realRoot, tmpDir, tmpIdentity, 'Temporary archive directory')
   await writeFileExclusiveSynced(tmpMetaPath, serializedMeta)
 
-  // Re-verify root, parent, and target safety immediately before rename and after all async hooks.
+  // Re-verify root, temporary dir identity (dev/ino), parent, and target safety right before rename.
   if (hooks?.beforeRename) await hooks.beforeRename(tmpDir, finalDir)
   const freshRealRoot = await ensureRootDirectorySafe(profile.rootDirectory)
   if (freshRealRoot !== realRoot) {
     throw new ArchiveError('symlink_escape', 'Archive rootDirectory changed during commit')
   }
+  await assertDirIdentity(freshRealRoot, tmpDir, tmpIdentity, 'Temporary archive directory')
   await assertNoSymlinkInside(freshRealRoot, finalParent)
   await assertNoSymlinkInside(freshRealRoot, finalDir)
 
@@ -695,7 +761,10 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
     await fs.rename(tmpDir, finalDir)
   } catch (err) {
     // Check whether another caller committed the same archiveId before failing; keep tmpDir intact.
-    const existing = await tryLoadExistingBundle(realRoot, finalDir, archiveId, input.source)
+    const existing = await tryLoadExistingBundle(freshRealRoot, finalDir, archiveId, input.source, {
+      plainText,
+      html
+    })
     if (existing.state === 'reuse') {
       return {
         archiveId,
@@ -711,6 +780,7 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
     )
   }
 
+  await assertDirIdentity(freshRealRoot, finalDir, tmpIdentity, 'Committed archive directory')
   if (hooks?.afterRename) await hooks.afterRename(finalDir)
 
   return {
@@ -749,29 +819,7 @@ export async function readArchiveBundle(input: {
     throw new ArchiveError('archive_corrupt', 'Archive directory is invalid or a symlink')
   }
 
-  let raw: string
-  try {
-    const metaStat = await fs.lstat(resolvedMeta)
-    if (metaStat.isSymbolicLink() || !metaStat.isFile()) {
-      throw new ArchiveError('symlink_escape', 'mail-meta.json must be a regular file')
-    }
-    raw = await fs.readFile(resolvedMeta, 'utf8')
-  } catch (err) {
-    if (err instanceof ArchiveError) throw err
-    throw new ArchiveError('archive_corrupt', 'Unable to read mail-meta.json')
-  }
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    throw new ArchiveError('archive_corrupt', 'mail-meta.json is not valid JSON')
-  }
-  const checked = validateMailMetaV1(parsed)
-  if (!checked.ok) {
-    throw new ArchiveError('archive_corrupt', `Invalid mail-meta.json: ${checked.errors.join('; ')}`)
-  }
-  const meta = checked.value
+  const meta = await safeReadMailMetaJson(realRoot, resolvedMeta)
 
   if (input.expectedArchiveId && meta.archiveId !== input.expectedArchiveId) {
     throw new ArchiveError('archive_corrupt', 'Archive ID does not match expected value')

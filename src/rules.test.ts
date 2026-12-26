@@ -310,4 +310,51 @@ test('returns incomplete instead of falling through when regex budget is exceede
     })
   )
   assert.equal(octRes.decision, 'matched')
+
+  // R01: missing summary headers (`headersPresent: false`) must NOT bypass sender blacklist.
+  const blacklistRule = makeRule({
+    id: 'rule-bl',
+    priority: 1,
+    blockedSenders: ['blocked@example.invalid'],
+    conditions: [{ field: 'body', operator: 'contains', value: 'yes' }]
+  })
+  const r01Summary = makeSummary({ fromAddress: '', headersPresent: false })
+  assert.equal(evaluateSummary(compileRules([blacklistRule]).rules[0], r01Summary).decision, 'needs_content')
+  const r01Res = await matchFirstRule({
+    compiled: compileRules([blacklistRule]),
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    summary: r01Summary,
+    loadFullContent: async () => ({
+      parsedMail: {
+        ...makeParsed('yes'),
+        header: { ...makeParsed('yes').header, fromAddress: 'blocked@example.invalid' }
+      }
+    })
+  })
+  assert.equal(r01Res.outcome, 'no_match')
+
+  // R02: 500 body contains conditions on 256 KiB body share one lowercased slice and respect time budget.
+  const manyConds = Array.from({ length: 500 }, (_, i) => ({
+    field: 'body' as const,
+    operator: 'contains' as const,
+    value: `never-found-${i}`
+  }))
+  const manyRule = makeRule({
+    id: 'rule-many',
+    priority: 1,
+    matchMode: 'any',
+    conditions: manyConds
+  })
+  const started = Date.now()
+  const manyRes = await matchFirstRule({
+    compiled: compileRules([manyRule, fallback]),
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    summary: makeSummary(),
+    loadFullContent: async () => ({ parsedMail: makeParsed('A'.repeat(256 * 1024)) })
+  })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 100, `Expected shared lowercase body scan (<100ms), got ${elapsed}ms`)
+  assert.equal(manyRes.outcome, 'matched')
 })

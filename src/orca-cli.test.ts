@@ -6,6 +6,7 @@ import {
   DefaultOrcaCliClient,
   OrcaCliError,
   buildHandoffArgs,
+  createSpawnProcessRunner,
   type ProcessRunRequest,
   type ProcessRunResult
 } from './orca-cli.ts'
@@ -25,6 +26,7 @@ test('parses verified bot list and chat list envelopes, filters remote/closed it
   const seenRequests: ProcessRunRequest[] = []
   const client = new DefaultOrcaCliClient({
     executable: 'orca',
+    verifyTargetBeforeSend: false,
     runner: async (req) => {
       seenRequests.push(req)
       if (req.args[0] === 'bot' && req.args[1] === 'list') {
@@ -39,32 +41,33 @@ test('parses verified bot list and chat list envelopes, filters remote/closed it
                   name: 'helper',
                   agent: 'demo',
                   paused: false,
-                  linked: false,
-                  remote: false,
+                  linked: [],
                   specialty: 'secret-specialty',
-                  chats: ['c-1']
+                  chats: { count: 1, home: true }
                 },
                 {
-                  id: 'b-unknown',
-                  name: 'unknown-origin-bot',
+                  id: 'b-linked-arr',
+                  name: 'linked-local',
                   agent: 'demo',
                   paused: false,
-                  linked: false
+                  linked: ['peer-a'],
+                  specialty: 'hidden',
+                  chats: { count: 2, home: false }
                 },
                 {
                   id: 'b-remote',
                   name: 'remote-bot',
                   agent: 'demo',
                   paused: false,
-                  linked: true,
-                  remote: true
+                  linked: [],
+                  onClient: 'paired-host'
                 },
                 {
                   id: 'b-unreach',
                   name: 'offline-bot',
                   agent: 'demo',
                   paused: false,
-                  linked: false
+                  linked: []
                 },
                 {
                   id: 'b-bad',
@@ -113,7 +116,8 @@ test('parses verified bot list and chat list envelopes, filters remote/closed it
 
   const botRes = await client.listBotsWithWarnings()
   assert.deepEqual(botRes.bots, [
-    { id: 'b-local', name: 'helper', paused: false, linked: false }
+    { id: 'b-local', name: 'helper', paused: false, linked: false },
+    { id: 'b-linked-arr', name: 'linked-local', paused: false, linked: true }
   ])
   assert.equal('specialty' in botRes.bots[0], false)
   assert.equal('chats' in botRes.bots[0], false)
@@ -230,6 +234,7 @@ test('builds non-shell argv for all Bot modes, Session target, and --retry-reque
 
 test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async () => {
   const accepted = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () =>
       makeOkResult(
         JSON.stringify({
@@ -250,8 +255,77 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
     { status: 'accepted', receiptId: 'rcpt-1', requestId: 'retry-1' }
   )
 
+  // B04: contradictory/negative flags or statuses MUST override messageId/receiptId.
+  for (const badPayload of [
+    { sent: false, messageId: 'm-1' },
+    { queued: false, receiptId: 'r-1' },
+    { status: 'cancelled', messageId: 'm-2' }
+  ]) {
+    const c = new DefaultOrcaCliClient({
+      verifyTargetBeforeSend: false,
+      runner: async () => makeOkResult(JSON.stringify({ id: 'env-bad', ok: true, result: badPayload }))
+    })
+    const res = await c.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })
+    assert.equal(res.status, 'failed', `Expected ${JSON.stringify(badPayload)} to be failed`)
+  }
+
+  // R05: error messages must be fixed/redacted without leaking raw stderr emails/tokens/paths.
+  const leakyClient = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
+    runner: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: JSON.stringify({ id: 'env-leak', ok: false, error: 'user@example.invalid token=abc123456' }),
+      stderr: `${'sk'}-testredacted1234567890`,
+      timedOut: false,
+      outputLimitExceeded: false
+    })
+  })
+  const leakRes = await leakyClient.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })
+  assert.equal(leakRes.status, 'failed')
+  if (leakRes.status === 'failed') {
+    assert.equal(leakRes.error.includes('user@example.invalid'), false)
+    assert.equal(leakRes.error.includes('abc123456'), false)
+    assert.equal(leakRes.error.includes('testredacted1234567890'), false)
+  }
+
+  // M12: verifyTargetBeforeSend defaults to true and rejects unknown bot/closed chat before send.
+  const calls: string[] = []
+  const verifiedDefault = new DefaultOrcaCliClient({
+    runner: async (req) => {
+      calls.push(req.args.join(' '))
+      if (req.args[0] === 'bot' && req.args[1] === 'list') {
+        return makeOkResult(
+          JSON.stringify({
+            id: 'v-1',
+            ok: true,
+            result: { bots: [{ id: 'b1', name: 'local-bot', agent: 'demo', paused: false, linked: [] }], unreachable: [] }
+          })
+        )
+      }
+      if (req.args[0] === 'bot' && req.args[1] === 'chats') {
+        return makeOkResult(
+          JSON.stringify({
+            id: 'v-2',
+            ok: true,
+            result: { bot: 'local-bot', chats: [{ id: 'c-open', title: 'Open', home: false, self: false, closed: false }] }
+          })
+        )
+      }
+      return makeOkResult(JSON.stringify({ id: 'v-3', ok: true, result: { accepted: true, receiptId: 'r-v' } }))
+    }
+  })
+  const badBot = await verifiedDefault.sendHandoff({ kind: 'bot', botName: 'ghost', chatMode: 'home', subject: 's', body: 'b' })
+  assert.equal(badBot.status, 'failed')
+  const closedChat = await verifiedDefault.sendHandoff({ kind: 'bot', botName: 'local-bot', chatMode: 'existing', chatId: 'c-closed', subject: 's', body: 'b' })
+  assert.equal(closedChat.status, 'failed')
+  const okSend = await verifiedDefault.sendHandoff({ kind: 'bot', botName: 'local-bot', chatMode: 'existing', chatId: 'c-open', subject: 's', body: 'b' })
+  assert.equal(okSend.status, 'accepted')
+  assert.equal(calls.filter((c) => c.startsWith('orchestration send')).length, 1)
+
   // B04: exitCode 0 with empty object `{}` must be uncertain, NOT accepted.
   const emptyObjResult = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () => makeOkResult(JSON.stringify({ id: 'env-empty', ok: true, result: {} }))
   })
   assert.equal(
@@ -261,6 +335,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
 
   // B04: `{ accepted: false }` must be failed, NOT accepted.
   const rejectedResult = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () => makeOkResult(JSON.stringify({ id: 'env-rej', ok: true, result: { accepted: false } }))
   })
   assert.equal(
@@ -270,6 +345,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
 
   // B04 + M15: `{ status: 'unknown', requestId: 'q' }` must be uncertain without guessing generic requestId is replayable.
   const unknownResult = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () =>
       makeOkResult(JSON.stringify({ id: 'env-unk', ok: true, result: { status: 'unknown', requestId: 'q' } }))
   })
@@ -281,6 +357,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
 
   // M15: uncertain status with explicit retryRequestId preserves it for replay.
   const replayableUncertain = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () =>
       makeOkResult(
         JSON.stringify({
@@ -299,6 +376,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
   // M13: custom env passed to client is filtered through the allowlist before hitting runner.
   let seenEnv: NodeJS.ProcessEnv | undefined
   const envClient = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     env: { PATH: '/usr/bin', SECRET_TOKEN: 'must-not-leak', ORCA_REMOTE_HOST: 'evil' },
     runner: async (req) => {
       seenEnv = req.env
@@ -341,6 +419,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
   )
 
   const targetClosed = new DefaultOrcaCliClient({
+    verifyTargetBeforeSend: false,
     runner: async () => ({
       exitCode: 1,
       signal: null,
@@ -407,7 +486,7 @@ test('spawns real executable via ORCA_CLI_COMMAND with shell:false and transfers
   const prev = process.env.ORCA_CLI_COMMAND
   process.env.ORCA_CLI_COMMAND = fakeCliPath
   try {
-    const client = new DefaultOrcaCliClient({ sendTimeoutMs: 5000 })
+    const client = new DefaultOrcaCliClient({ sendTimeoutMs: 5000, verifyTargetBeforeSend: false })
     const res = await client.sendHandoff({
       kind: 'bot',
       botName: 'demo',
@@ -423,4 +502,34 @@ test('spawns real executable via ORCA_CLI_COMMAND with shell:false and transfers
     if (prev === undefined) delete process.env.ORCA_CLI_COMMAND
     else process.env.ORCA_CLI_COMMAND = prev
   }
+})
+
+test('M14 settles runner promptly even when grandchild keeps inherited stdout pipe open after exit', async () => {
+  const dir = path.join(process.cwd(), '.test-artifacts', 'phase2', `cli-pipe-${Date.now()}`)
+  await fs.mkdir(dir, { recursive: true })
+  const scriptPath = path.join(dir, 'hold-pipe.mjs')
+  await fs.writeFile(
+    scriptPath,
+    [
+      '#!/usr/bin/env node',
+      'import { spawn } from "node:child_process";',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true });',
+      'child.unref();',
+      'process.exit(0);'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const runner = createSpawnProcessRunner({ postExitGraceMs: 100 })
+  const started = Date.now()
+  const res = await runner({
+    executable: scriptPath,
+    args: [],
+    timeoutMs: 2000,
+    maxStdoutBytes: 64 * 1024,
+    maxStderrBytes: 64 * 1024
+  })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 800, `Expected prompt settlement (<800ms), got ${elapsed}ms`)
+  assert.equal(res.timedOut, false)
+  assert.equal(res.exitCode, 0)
 })

@@ -541,30 +541,30 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
         parser.restore(cp)
         if (!parser.skipValue()) return null
       }
-      const sectionMatch = attrName.match(/^BODY\[([^\]]*)\](?:<(\d+)>)?$/)
+      const sectionMatch = attrName.match(/^BODY\[([^\]]*)\](?:<([^>]*)>)?$/)
       if (sectionMatch) {
         const section = sectionMatch[1]
         const rawOrigin = sectionMatch[2]
-        const parsedOrigin = rawOrigin !== undefined ? Number(rawOrigin) : null
-        const validOrigin =
-          parsedOrigin !== null && Number.isSafeInteger(parsedOrigin) && parsedOrigin >= 0
-            ? parsedOrigin
-            : null
-        if (section === '' && rawOrigin === undefined) {
+        if (rawOrigin !== undefined) {
+          // Reject malformed or non-safe-integer partial origins instead of coercing them to null.
+          if (!/^\d+$/.test(rawOrigin)) return null
+          const parsedOrigin = Number(rawOrigin)
+          if (!Number.isSafeInteger(parsedOrigin) || parsedOrigin < 0) return null
+          if (bytes !== null) {
+            bodySections.push({ section, origin: parsedOrigin, bytes })
+          }
+          continue
+        }
+        if (section === '') {
           if (sawBodyAttr) return null
           sawBodyAttr = true
           bodyBytes = bytes
-        } else if (section.startsWith('HEADER.FIELDS') && rawOrigin === undefined) {
+        } else if (section.startsWith('HEADER.FIELDS')) {
           if (sawHeaderAttr) return null
           sawHeaderAttr = true
           headerBytes = bytes
         } else if (bytes !== null) {
-          // Keep partial BODY[]<origin> and specific MIME sections separate from full bodyBytes.
-          bodySections.push({
-            section,
-            origin: validOrigin,
-            bytes
-          })
+          bodySections.push({ section, origin: null, bytes })
         }
       }
       continue

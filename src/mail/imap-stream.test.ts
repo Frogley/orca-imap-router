@@ -281,3 +281,93 @@ test('wakeSignal arriving before +idling continuation waits for continuation, se
   assert.equal(ex.uidValidity, 1)
   await client.close()
 })
+
+test('M04 skips CID inline text parts via classifyMimePart and flags unsafe body section IDs as bodyTruncated', async () => {
+  const mainBody = Buffer.from('primary body text', 'utf8')
+  const requestedSections: string[] = []
+  const client = new ImapClient({
+    host: '127.0.0.1',
+    port: 143,
+    tlsMode: 'plain',
+    allowInsecurePlain: true,
+    transportFactory: async () => {
+      const { stream } = createScriptedDuplex((tag, line, reply) => {
+        if (line.includes(' LOGIN ')) reply(`${tag} OK LOGIN\r\n`)
+        else if (line.endsWith(' CAPABILITY')) reply(`* CAPABILITY IMAP4rev1\r\n${tag} OK CAP\r\n`)
+        else if (line.includes('BODY.PEEK[')) {
+          requestedSections.push(line)
+          reply(`* 1 FETCH (UID 55 BODY[1]<0> {${mainBody.length}}\r\n`)
+          reply(mainBody)
+          reply(`)\r\n${tag} OK FETCH\r\n`)
+        } else if (line.endsWith(' LOGOUT')) reply(`${tag} OK LOGOUT\r\n`)
+      })
+      return stream
+    }
+  })
+
+  await client.connect()
+  await client.login('u@example.invalid', 'pw', false)
+
+  // Inline text/plain with disposition inline + Content-ID is classified as inline (not body) -> no truncation.
+  const inlineRes = await client.fetchMessageBodyParts(
+    55,
+    [
+      {
+        partId: '1',
+        contentType: 'text/plain',
+        disposition: null,
+        filename: null,
+        sizeBytes: mainBody.length,
+        contentId: null,
+        charset: 'UTF-8',
+        encoding: '7bit'
+      },
+      {
+        partId: '2',
+        contentType: 'text/plain',
+        disposition: 'inline',
+        filename: null,
+        sizeBytes: 20,
+        contentId: '<inline-note@example.invalid>',
+        charset: 'UTF-8',
+        encoding: '7bit'
+      }
+    ],
+    { maxBytes: 4096 }
+  )
+  assert.equal(inlineRes.plainText, 'primary body text')
+  assert.equal(inlineRes.bodyTruncated, false)
+  assert.equal(requestedSections.length, 1)
+
+  // An unsafe section id on a body part MUST flag bodyTruncated=true with explicit warning.
+  const unsafeRes = await client.fetchMessageBodyParts(
+    55,
+    [
+      {
+        partId: '1',
+        contentType: 'text/plain',
+        disposition: null,
+        filename: null,
+        sizeBytes: mainBody.length,
+        contentId: null,
+        charset: 'UTF-8',
+        encoding: '7bit'
+      },
+      {
+        partId: 'bad..section',
+        contentType: 'text/html',
+        disposition: null,
+        filename: null,
+        sizeBytes: 20,
+        contentId: null,
+        charset: 'UTF-8',
+        encoding: '7bit'
+      }
+    ],
+    { maxBytes: 4096 }
+  )
+  assert.equal(unsafeRes.bodyTruncated, true)
+  assert.ok(unsafeRes.warnings.includes('body_part_skipped_unsafe_section'))
+
+  await client.close()
+})

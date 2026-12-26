@@ -82,6 +82,8 @@ export type RuleFullContent = {
   parsedMail: ParsedMail | null
   bodyTruncated?: boolean
   attachmentsComplete?: boolean
+  fetchMode?: 'full' | 'bounded_parts'
+  fetchLimitBytes?: number
   warnings?: readonly string[]
 }
 
@@ -385,12 +387,38 @@ function matchSingleTextWithBudget(
 
 function matchBodyWithChunks(
   bodyText: string,
+  cachedLower: string | null,
   condition: Extract<CompiledCondition, { kind: 'text_contains' | 'text_regex' }>,
   budget: MatchBudget,
   bodyTruncated: boolean,
   warnings: string[]
 ): { decision: 'matched' | 'rejected' | 'incomplete'; errorCode?: string; reason?: string } {
+  const nowFn = budget.now ?? Date.now
+  if (nowFn() >= budget.deadlineMs || budget.stepsUsed >= budget.maxSteps) {
+    return {
+      decision: 'incomplete',
+      errorCode: 'regex_budget_exceeded',
+      reason: 'Per-message match budget exhausted'
+    }
+  }
+  budget.stepsUsed += 1
   if (condition.kind === 'text_contains') {
+    if (cachedLower !== null) {
+      if (cachedLower.includes(condition.needleLower)) {
+        return { decision: 'matched' }
+      }
+      const truncated = Buffer.byteLength(bodyText, 'utf8') > MAX_BODY_MATCH_BYTES
+      if (truncated || bodyTruncated) {
+        return {
+          decision: 'incomplete',
+          errorCode: truncated ? 'body_budget_exceeded' : 'body_truncated',
+          reason: truncated
+            ? `Body exceeded ${MAX_BODY_MATCH_BYTES} bytes match budget`
+            : 'Body was truncated before full rule evaluation'
+        }
+      }
+      return { decision: 'rejected' }
+    }
     const { text: bounded, truncated } = sliceToUtf8Bytes(bodyText, MAX_BODY_MATCH_BYTES)
     if (truncated) warnings.push('body_match_budget_truncated')
     if (bounded.toLowerCase().includes(condition.needleLower)) {
@@ -474,6 +502,21 @@ export function evaluateSummary(
   budget: MatchBudget = createMatchBudget()
 ): RuleEvaluationResult {
   const warnings: string[] = []
+  const nowFn = budget.now ?? Date.now
+  if (nowFn() >= budget.deadlineMs || budget.stepsUsed >= budget.maxSteps) {
+    return {
+      decision: 'incomplete',
+      warnings,
+      errorCode: 'regex_budget_exceeded',
+      reason: 'Per-message match budget exhausted'
+    }
+  }
+  const hasSenderFilters =
+    compiledRule.blockedSenders.size > 0 || compiledRule.allowedSenders.size > 0
+  // R01: Missing summary headers must NEVER bypass sender blacklist/whitelist as empty address.
+  if (summary.headersPresent === false && hasSenderFilters) {
+    return { decision: 'needs_content', warnings }
+  }
   if (!checkSenderPreconditions(compiledRule, summary.fromAddress)) {
     return { decision: 'rejected', warnings }
   }
@@ -487,6 +530,14 @@ export function evaluateSummary(
   let firstIncomplete: { errorCode: string; reason: string } | null = null
 
   for (const condition of compiledRule.conditions) {
+    if (nowFn() >= budget.deadlineMs || budget.stepsUsed >= budget.maxSteps) {
+      decisions.push('incomplete')
+      firstIncomplete ??= {
+        errorCode: 'regex_budget_exceeded',
+        reason: 'Per-message match budget exhausted'
+      }
+      break
+    }
     if (condition.kind === 'text_regex_error') {
       decisions.push('incomplete')
       firstIncomplete ??= { errorCode: condition.code, reason: condition.message }
@@ -522,6 +573,11 @@ export function evaluateSummary(
     }
 
     if (condition.field === 'subject') {
+      if (summary.headersPresent === false) {
+        decisions.push('needs_content')
+        continue
+      }
+      budget.stepsUsed += 1
       const res = matchSingleTextWithBudget(
         summary.subject,
         condition,
@@ -595,14 +651,18 @@ export function evaluateFull(
   compiledRule: CompiledRule,
   summary: MailSummary,
   content: RuleFullContent,
-  budget: MatchBudget = createMatchBudget()
+  budget: MatchBudget = createMatchBudget(),
+  cachedBodyLower?: string | null
 ): RuleEvaluationResult {
   const warnings: string[] = [...(content.warnings ?? [])]
-  if (!checkSenderPreconditions(compiledRule, summary.fromAddress)) {
-    return { decision: 'rejected', warnings }
-  }
-  if (compiledRule.conditions.length === 0) {
-    return { decision: 'matched', warnings }
+  const nowFn = budget.now ?? Date.now
+  if (nowFn() >= budget.deadlineMs || budget.stepsUsed >= budget.maxSteps) {
+    return {
+      decision: 'incomplete',
+      warnings,
+      errorCode: 'regex_budget_exceeded',
+      reason: 'Per-message match budget exhausted'
+    }
   }
   if (!content.parsedMail) {
     return {
@@ -612,8 +672,16 @@ export function evaluateFull(
       reason: 'Message content could not be loaded for rule evaluation'
     }
   }
-
   const parsed = content.parsedMail
+  // R01: Always re-verify sender preconditions against full MIME header when available.
+  const effectiveSender = parsed.header.fromAddress || summary.fromAddress
+  if (!checkSenderPreconditions(compiledRule, effectiveSender)) {
+    return { decision: 'rejected', warnings }
+  }
+  if (compiledRule.conditions.length === 0) {
+    return { decision: 'matched', warnings }
+  }
+
   const bodyTruncated = Boolean(content.bodyTruncated)
   const attachmentsKnown =
     content.attachmentsComplete !== undefined
@@ -626,7 +694,26 @@ export function evaluateFull(
   const decisions: MatchDecision[] = []
   let firstIncomplete: { errorCode: string; reason: string } | null = null
 
+  let sharedBodyLower: string | null = cachedBodyLower ?? null
+  const ensureBodyLower = (): string => {
+    if (sharedBodyLower !== null) return sharedBodyLower
+    const sliced = sliceToUtf8Bytes(parsed.searchableText, MAX_BODY_MATCH_BYTES)
+    if (sliced.truncated && !warnings.includes('body_match_budget_truncated')) {
+      warnings.push('body_match_budget_truncated')
+    }
+    sharedBodyLower = sliced.text.toLowerCase()
+    return sharedBodyLower
+  }
+
   for (const condition of compiledRule.conditions) {
+    if (nowFn() >= budget.deadlineMs || budget.stepsUsed >= budget.maxSteps) {
+      decisions.push('incomplete')
+      firstIncomplete ??= {
+        errorCode: 'regex_budget_exceeded',
+        reason: 'Per-message match budget exhausted'
+      }
+      break
+    }
     if (condition.kind === 'text_regex_error') {
       decisions.push('incomplete')
       firstIncomplete ??= { errorCode: condition.code, reason: condition.message }
@@ -634,8 +721,9 @@ export function evaluateFull(
     }
 
     if ((condition.kind === 'text_contains' || condition.kind === 'text_regex') && condition.field === 'subject') {
+      budget.stepsUsed += 1
       const res = matchSingleTextWithBudget(
-        summary.subject || parsed.header.subject,
+        parsed.header.subject || summary.subject,
         condition,
         MAX_SUBJECT_MATCH_BYTES,
         budget,
@@ -706,6 +794,7 @@ export function evaluateFull(
     if (condition.field === 'body') {
       const res = matchBodyWithChunks(
         parsed.searchableText,
+        condition.kind === 'text_contains' ? ensureBodyLower() : null,
         condition,
         budget,
         bodyTruncated,
@@ -790,7 +879,10 @@ export async function matchFirstRule(input: {
   accountId: string
   folderId: string
   summary: MailSummary
-  loadFullContent?: (rule: RoutingRule) => Promise<RuleFullContent | null>
+  loadFullContent?: (
+    rule: RoutingRule,
+    existing: RuleFullContent | null
+  ) => Promise<RuleFullContent | null>
   budget?: MatchBudget
   now?: () => number
 }): Promise<FirstMatchResult> {
@@ -802,7 +894,7 @@ export async function matchFirstRule(input: {
       deadlineMs: nowFn() + MAX_EMAIL_MATCH_TIME_MS,
       now: nowFn
     })
-  // Track only active regex matching time so async IMAP fetch latency never trips regex_budget_exceeded.
+  // Track only active matching time so async IMAP fetch latency never trips regex_budget_exceeded.
   const elapsedRef = {
     elapsedMs: 0,
     maxTimeMs: Math.max(0, budget.deadlineMs - nowFn())
@@ -810,6 +902,21 @@ export async function matchFirstRule(input: {
   const warnings: string[] = []
   let usedFullContent = false
   let loadedContent: RuleFullContent | null = null
+  let cachedBodyLower: string | null = null
+  let cachedBodySourceRef: string | null = null
+
+  const getSharedBodyLower = (content: RuleFullContent): string | null => {
+    const raw = content.parsedMail?.searchableText ?? null
+    if (raw === null) return null
+    if (cachedBodySourceRef === raw && cachedBodyLower !== null) return cachedBodyLower
+    const sliced = sliceToUtf8Bytes(raw, MAX_BODY_MATCH_BYTES)
+    if (sliced.truncated && !warnings.includes('body_match_budget_truncated')) {
+      warnings.push('body_match_budget_truncated')
+    }
+    cachedBodySourceRef = raw
+    cachedBodyLower = sliced.text.toLowerCase()
+    return cachedBodyLower
+  }
 
   const candidates = input.compiled.rules.filter((item) => {
     if (!item.rule.enabled) return false
@@ -819,6 +926,17 @@ export async function matchFirstRule(input: {
   })
 
   for (const candidate of candidates) {
+    if (elapsedRef.elapsedMs >= elapsedRef.maxTimeMs || budget.stepsUsed >= budget.maxSteps) {
+      return {
+        outcome: 'incomplete',
+        rule: candidate.rule,
+        usedFullContent,
+        loadedContent,
+        errorCode: 'regex_budget_exceeded',
+        reason: 'Per-message match budget exhausted',
+        warnings
+      }
+    }
     const stage1 = withActiveMatchClock(budget, elapsedRef, nowFn, () =>
       evaluateSummary(candidate, input.summary, budget)
     )
@@ -845,31 +963,40 @@ export async function matchFirstRule(input: {
       }
     }
 
-    // needs_content: fetch at most once per message and cache for subsequent rules and archiving.
-    if (!usedFullContent) {
-      usedFullContent = true
+    // Fetch content on demand; allow upgrading a prior bounded_parts cache when a later rule permits larger full fetch.
+    const needsLoadOrUpgrade = !usedFullContent || loadedContent?.fetchMode === 'bounded_parts'
+    if (needsLoadOrUpgrade) {
       if (!input.loadFullContent) {
-        return {
-          outcome: 'incomplete',
-          rule: candidate.rule,
-          usedFullContent,
-          loadedContent,
-          errorCode: 'content_loader_missing',
-          reason: 'Full content is required to evaluate higher-priority rule',
-          warnings
+        if (!usedFullContent) {
+          return {
+            outcome: 'incomplete',
+            rule: candidate.rule,
+            usedFullContent: true,
+            loadedContent,
+            errorCode: 'content_loader_missing',
+            reason: 'Full content is required to evaluate higher-priority rule',
+            warnings
+          }
         }
-      }
-      try {
-        loadedContent = await input.loadFullContent(candidate.rule)
-      } catch (err) {
-        return {
-          outcome: 'incomplete',
-          rule: candidate.rule,
-          usedFullContent,
-          loadedContent: null,
-          errorCode: 'content_load_failed',
-          reason: err instanceof Error ? err.message : String(err),
-          warnings
+      } else {
+        try {
+          const nextContent = await input.loadFullContent(candidate.rule, loadedContent)
+          usedFullContent = true
+          if (nextContent !== loadedContent) {
+            loadedContent = nextContent
+            cachedBodyLower = null
+            cachedBodySourceRef = null
+          }
+        } catch (err) {
+          return {
+            outcome: 'incomplete',
+            rule: candidate.rule,
+            usedFullContent: true,
+            loadedContent: null,
+            errorCode: 'content_load_failed',
+            reason: err instanceof Error ? err.message : String(err),
+            warnings
+          }
         }
       }
     }
@@ -886,8 +1013,9 @@ export async function matchFirstRule(input: {
       }
     }
 
+    const bodyLower = getSharedBodyLower(loadedContent)
     const stage2 = withActiveMatchClock(budget, elapsedRef, nowFn, () =>
-      evaluateFull(candidate, input.summary, loadedContent!, budget)
+      evaluateFull(candidate, input.summary, loadedContent!, budget, bodyLower)
     )
     warnings.push(...stage2.warnings)
     if (stage2.decision === 'rejected') continue

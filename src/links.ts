@@ -140,6 +140,7 @@ function normalizeHttpUrl(rawCandidate: string, maxUrlLength: number): {
 }
 
 const MAX_HTML_ATTR_SCAN_CHARS = 4096
+const MAX_ANCHOR_TEXT_SCAN_CHARS = 512
 
 function extractHrefFromAttrs(attrs: string): string | null {
   const m = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i)
@@ -147,36 +148,89 @@ function extractHrefFromAttrs(attrs: string): string | null {
   return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '')
 }
 
+function asciiLowerAt(text: string, idx: number): string {
+  const code = text.charCodeAt(idx)
+  if (code >= 65 && code <= 90) return String.fromCharCode(code + 32)
+  return text[idx]
+}
+
+function matchesAsciiInsensitive(text: string, offset: number, literalLower: string): boolean {
+  if (offset + literalLower.length > text.length) return false
+  for (let i = 0; i < literalLower.length; i++) {
+    if (asciiLowerAt(text, offset + i) !== literalLower[i]) return false
+  }
+  return true
+}
+
+function findAsciiCloseTag(text: string, start: number, end: number, tagLower: string): number {
+  for (let i = start; i <= end - tagLower.length; i++) {
+    if (text.charCodeAt(i) === 60 /* '<' */ && matchesAsciiInsensitive(text, i, tagLower)) {
+      return i
+    }
+  }
+  return -1
+}
+
+/**
+ * Single-pass linear HTML href scanner directly on the raw string (zero full-string toLowerCase()
+ * so Unicode expansion like `İ` never shifts indices, and bounded closing-tag windows prevent O(N^2)).
+ */
 function scanHtmlHrefsLinear(
   html: string,
   onLink: (href: string, label?: string) => boolean
 ): void {
-  const lower = html.toLowerCase()
+  const len = html.length
   let pos = 0
-  while (pos < html.length) {
+  while (pos < len) {
     const open = html.indexOf('<', pos)
     if (open < 0) break
-    const nextChar = lower[open + 1]
-    if (!nextChar || nextChar < 'a' || nextChar > 'z') {
+
+    // Skip HTML comments linearly in one pass.
+    if (html.startsWith('<!--', open)) {
+      const endComment = html.indexOf('-->', open + 4)
+      if (endComment < 0) break
+      pos = endComment + 3
+      continue
+    }
+
+    const ch = html.charCodeAt(open + 1)
+    const isAsciiAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+    if (!isAsciiAlpha) {
       pos = open + 1
       continue
     }
+
     const gt = html.indexOf('>', open + 1)
     if (gt < 0) break
-    const tagEnd = Math.min(gt, open + MAX_HTML_ATTR_SCAN_CHARS)
     if (gt - open > MAX_HTML_ATTR_SCAN_CHARS) {
       pos = gt + 1
       continue
     }
-    const inner = html.slice(open + 1, tagEnd)
-    const spaceIdx = inner.search(/[\s/]/)
-    const tagName = (spaceIdx >= 0 ? inner.slice(0, spaceIdx) : inner).toLowerCase()
-    const attrs = spaceIdx >= 0 ? inner.slice(spaceIdx) : ''
+
+    let nameEnd = open + 1
+    while (nameEnd < gt) {
+      const c = html.charCodeAt(nameEnd)
+      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 47 /* '/' */) break
+      nameEnd += 1
+    }
+    const tagName = html.slice(open + 1, nameEnd).toLowerCase()
+
+    // Skip <script> and <style> bodies linearly without backtracking.
+    if (tagName === 'script' || tagName === 'style') {
+      const closeTag = `</${tagName}>`
+      const closeIdx = findAsciiCloseTag(html, gt + 1, len, closeTag)
+      if (closeIdx < 0) break
+      pos = closeIdx + closeTag.length
+      continue
+    }
+
+    const attrs = html.slice(nameEnd, gt)
     const href = extractHrefFromAttrs(attrs)
     if (href) {
       if (tagName === 'a') {
-        const closeIdx = lower.indexOf('</a>', gt + 1)
-        if (closeIdx >= 0 && closeIdx - (gt + 1) <= MAX_HTML_ATTR_SCAN_CHARS) {
+        const searchEnd = Math.min(len, gt + 1 + MAX_ANCHOR_TEXT_SCAN_CHARS)
+        const closeIdx = findAsciiCloseTag(html, gt + 1, searchEnd, '</a>')
+        if (closeIdx >= 0) {
           const label = extractLabelText(html.slice(gt + 1, closeIdx))
           if (onLink(href, label)) return
           pos = closeIdx + 4
@@ -258,12 +312,7 @@ export function extractMailLinks(input: ExtractMailLinksInput): ExtractMailLinks
   if (typeof input.html === 'string' && input.html.length > 0 && budgetLeft > 0 && !limitReached) {
     const sliced = truncateUtf8(input.html, budgetLeft)
     if (sliced.truncated) addWarningOnce('links_html_scan_truncated')
-    const sanitized = sliced.text
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-
-    scanHtmlHrefsLinear(sanitized, (href, label) => pushLink(href, 'html', label))
+    scanHtmlHrefsLinear(sliced.text, (href, label) => pushLink(href, 'html', label))
   }
 
   return { links, warnings }

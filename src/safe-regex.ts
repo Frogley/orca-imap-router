@@ -172,6 +172,41 @@ const DOT_EXCLUDED_RANGES: readonly CodePointRange[] = [
   { start: 0x2028, end: 0x2029 }
 ]
 
+// Shared bidirectional case-equivalence groups (including cross-ASCII Unicode folds like Kelvin sign & long s).
+const SPECIAL_CASE_GROUPS: readonly (readonly number[])[] = [
+  [0x4b, 0x6b, 0x212a], // K, k, K (Kelvin sign)
+  [0x53, 0x73, 0x017f]  // S, s, ſ (Latin small letter long s)
+]
+
+function expandSpecialCodePoint(cp: number, out: number[]): void {
+  for (const group of SPECIAL_CASE_GROUPS) {
+    if (group.includes(cp)) {
+      for (const member of group) {
+        if (!out.includes(member)) out.push(member)
+      }
+    }
+  }
+}
+
+function getCaseEquivalents(cp: number): number[] {
+  const eq = [cp]
+  if (isAsciiLetter(cp)) {
+    eq.push(cp >= 0x61 ? cp - 0x20 : cp + 0x20)
+  } else if (cp > 0x7f) {
+    const ch = String.fromCodePoint(cp)
+    for (const variant of [ch.toLowerCase(), ch.toUpperCase()]) {
+      if (variant !== ch) {
+        const vcp = variant.codePointAt(0)
+        if (vcp !== undefined && variant.length === String.fromCodePoint(vcp).length && !eq.includes(vcp)) {
+          eq.push(vcp)
+        }
+      }
+    }
+  }
+  expandSpecialCodePoint(cp, eq)
+  return eq
+}
+
 function expandCaseRanges(raw: readonly CodePointRange[]): CodePointRange[] {
   const extra: CodePointRange[] = []
   for (const r of raw) {
@@ -186,17 +221,19 @@ function expandCaseRanges(raw: readonly CodePointRange[]): CodePointRange[] {
     if (lowerStart <= lowerEnd) {
       extra.push({ start: lowerStart - 0x20, end: lowerEnd - 0x20 })
     }
-    // Fold non-ASCII single-code-point case mappings for small ranges so static overlap checks match runtime `i`.
-    if (r.end > 0x7f && r.end - r.start <= 512) {
+    // Always include cross-ASCII Unicode equivalence groups when any member overlaps the range.
+    for (const group of SPECIAL_CASE_GROUPS) {
+      if (group.some((member) => member >= r.start && member <= r.end)) {
+        for (const member of group) {
+          extra.push({ start: member, end: member })
+        }
+      }
+    }
+    // Fold non-ASCII single-code-point case mappings for bounded ranges so static checks match runtime `i`.
+    if (r.end > 0x7f && r.end - r.start <= 1024) {
       for (let cp = Math.max(0x80, r.start); cp <= r.end; cp++) {
-        const ch = String.fromCodePoint(cp)
-        for (const variant of [ch.toLowerCase(), ch.toUpperCase()]) {
-          if (variant !== ch) {
-            const vcp = variant.codePointAt(0)
-            if (vcp !== undefined && variant.length === String.fromCodePoint(vcp).length) {
-              extra.push({ start: vcp, end: vcp })
-            }
-          }
+        for (const eq of getCaseEquivalents(cp)) {
+          extra.push({ start: eq, end: eq })
         }
       }
     }
@@ -263,24 +300,10 @@ function matchesCodePoint(matcher: CharSetMatcher, cp: number, ignoreCase: boole
   }
   let matched = codePointInRanges(cp, matcher.ranges)
   if (!matched && ignoreCase) {
-    if (isAsciiLetter(cp)) {
-      const toggled = cp >= 0x61 ? cp - 0x20 : cp + 0x20
-      matched = codePointInRanges(toggled, matcher.ranges)
-    } else if (cp > 0x7f) {
-      const str = String.fromCodePoint(cp)
-      const lower = str.toLowerCase()
-      const upper = str.toUpperCase()
-      if (lower !== str) {
-        const lcp = lower.codePointAt(0)
-        if (lcp !== undefined && lower.length === String.fromCodePoint(lcp).length) {
-          matched = codePointInRanges(lcp, matcher.ranges)
-        }
-      }
-      if (!matched && upper !== str) {
-        const ucp = upper.codePointAt(0)
-        if (ucp !== undefined && upper.length === String.fromCodePoint(ucp).length) {
-          matched = codePointInRanges(ucp, matcher.ranges)
-        }
+    for (const eq of getCaseEquivalents(cp)) {
+      if (eq !== cp && codePointInRanges(eq, matcher.ranges)) {
+        matched = true
+        break
       }
     }
   }
@@ -913,24 +936,54 @@ function collectLastRanges(node: RegexAstNode, ignoreCase: boolean): CodePointRa
 }
 
 function hasAmbiguousRepeatSequence(node: RegexAstNode, ignoreCase: boolean): boolean {
-  if (node.kind !== 'seq' || node.items.length < 2) return false
-  for (let k = 1; k < node.items.length; k++) {
-    const prefix: RegexAstNode = { kind: 'seq', items: node.items.slice(0, k) }
-    const suffix: RegexAstNode = { kind: 'seq', items: node.items.slice(k) }
-    const prefixFirst = collectFirstRanges(prefix, ignoreCase)
-    const suffixFirst = collectFirstRanges(suffix, ignoreCase)
-    if (isNullable(prefix) && rangesOverlap(prefixFirst, suffixFirst)) {
-      return true
-    }
-    // Reject nullable suffixes overlapping the loop head (e.g. `(aa?)+`).
-    if (isNullable(suffix) && rangesOverlap(collectLastRanges(prefix, ignoreCase), suffixFirst)) {
-      return true
-    }
-    if (isNullable(suffix) && rangesOverlap(prefixFirst, suffixFirst)) {
-      return true
+  switch (node.kind) {
+    case 'empty':
+    case 'anchor':
+    case 'charset':
+      return false
+    case 'alt':
+      // Recursively inspect every alternation branch (catches `(aa?|b)+`).
+      return node.branches.some((branch) => hasAmbiguousRepeatSequence(branch, ignoreCase))
+    case 'repeat':
+      return hasAmbiguousRepeatSequence(node.child, ignoreCase)
+    case 'seq': {
+      if (node.items.some((item) => hasAmbiguousRepeatSequence(item, ignoreCase))) {
+        return true
+      }
+      if (node.items.length < 2) return false
+      // Reject adjacent (or nullable-separated) nullable elements with overlapping character sets (e.g. `(ab?b?c)+`).
+      for (let i = 0; i < node.items.length; i++) {
+        const left = node.items[i]
+        if (!isNullable(left)) continue
+        const leftFirst = collectFirstRanges(left, ignoreCase)
+        for (let j = i + 1; j < node.items.length; j++) {
+          const right = node.items[j]
+          if (right.kind === 'empty' || right.kind === 'anchor') continue
+          if (isNullable(right) && rangesOverlap(leftFirst, collectFirstRanges(right, ignoreCase))) {
+            return true
+          }
+          if (!isNullable(right)) break
+        }
+      }
+      for (let k = 1; k < node.items.length; k++) {
+        const prefix: RegexAstNode = { kind: 'seq', items: node.items.slice(0, k) }
+        const suffix: RegexAstNode = { kind: 'seq', items: node.items.slice(k) }
+        const prefixFirst = collectFirstRanges(prefix, ignoreCase)
+        const suffixFirst = collectFirstRanges(suffix, ignoreCase)
+        if (isNullable(prefix) && rangesOverlap(prefixFirst, suffixFirst)) {
+          return true
+        }
+        // Reject nullable suffixes overlapping the loop head (e.g. `(aa?)+`).
+        if (isNullable(suffix) && rangesOverlap(collectLastRanges(prefix, ignoreCase), suffixFirst)) {
+          return true
+        }
+        if (isNullable(suffix) && rangesOverlap(prefixFirst, suffixFirst)) {
+          return true
+        }
+      }
+      return false
     }
   }
-  return false
 }
 
 function validateAstSafety(node: RegexAstNode, ignoreCase: boolean): void {

@@ -202,4 +202,22 @@ test('extracts charset/encoding from BODYSTRUCTURE and keeps specific bodySectio
   assert.equal(frame.bodySections?.[0].section, '1.2')
   assert.equal(frame.bodySections?.[0].origin, 0)
   assert.equal(Buffer.from(frame.bodySections?.[0].bytes ?? []).toString('utf8'), 'hello part')
+
+  // M07: reject overflowing/malformed partial origin instead of coercing to null.
+  assert.equal(
+    parseFetchFrame([
+      { kind: 'text', text: '* 1 FETCH (UID 9 BODY[1.2]<99999999999999999999> ' },
+      { kind: 'literal', declaredLength: partBytes.length, bytes: partBytes },
+      { kind: 'text', text: ')' }
+    ]),
+    null
+  )
+  assert.equal(
+    parseFetchFrame([
+      { kind: 'text', text: '* 1 FETCH (UID 9 BODY[]<abc> ' },
+      { kind: 'literal', declaredLength: partBytes.length, bytes: partBytes },
+      { kind: 'text', text: ')' }
+    ]),
+    null
+  )
 })

@@ -61,6 +61,7 @@ type AccountRuntime = {
   enabledFolders: FolderConfig[]
   generation: number
   session: ImapSessionManager<SyncImapClientLike> | null
+  startingPromise: Promise<void> | null
   controller: AbortController
   lastSnapshot: ImapSessionSnapshot | null
   lastSyncError: string | null
@@ -221,6 +222,7 @@ export class AccountCoordinator {
         enabledFolders: account.folders.filter((f) => f.enabled),
         generation: ++this.globalGeneration,
         session: null,
+        startingPromise: null,
         controller: new AbortController(),
         lastSnapshot: null,
         lastSyncError: null,
@@ -242,15 +244,24 @@ export class AccountCoordinator {
     this.emitSnapshots()
   }
 
-  private async startRuntime(runtime: AccountRuntime): Promise<void> {
+  private startRuntime(runtime: AccountRuntime): Promise<void> {
     if (!runtime.account.enabled || runtime.enabledFolders.length === 0) {
-      return
+      return Promise.resolve()
     }
     if (runtime.account.syncMode === 'manual') {
       // Manual accounts never spawn background sessions or polling timers.
-      return
+      return Promise.resolve()
     }
+    const p = this.doStartRuntime(runtime).finally(() => {
+      if (runtime.startingPromise === p) {
+        runtime.startingPromise = null
+      }
+    })
+    runtime.startingPromise = p
+    return p
+  }
 
+  private async doStartRuntime(runtime: AccountRuntime): Promise<void> {
     let secrets: { password: string; proxyUrl?: string }
     try {
       secrets = await this.deps.store.resolveAccountSecrets(runtime.account.id)
@@ -418,12 +429,21 @@ export class AccountCoordinator {
       this.emitSnapshots()
     }
 
-    if (runtime.session) {
+    if (runtime.account.syncMode === 'manual') {
+      await this.runWithManualShortConnection(runtime, targetFolders, exec)
+    } else {
+      // M22: non-manual accounts MUST reuse their single managed session; never spawn a second short connection.
+      if (runtime.startingPromise) {
+        await runtime.startingPromise
+      }
+      if (!runtime.session) {
+        throw new Error(
+          runtime.lastSyncError ?? `Account "${accountId}" session is not ready`
+        )
+      }
       await runtime.session.enqueueTask(async ({ client, signal }) => {
         await exec(client, signal)
       })
-    } else {
-      await this.runWithManualShortConnection(runtime, targetFolders, exec)
     }
     return results
   }
@@ -479,12 +499,21 @@ export class AccountCoordinator {
       })
     }
 
-    if (runtime.session) {
+    if (runtime.account.syncMode === 'manual') {
+      await this.runWithManualShortConnection(runtime, [folder], exec)
+    } else {
+      // M22: non-manual accounts MUST reuse their single managed session; never spawn a second short connection.
+      if (runtime.startingPromise) {
+        await runtime.startingPromise
+      }
+      if (!runtime.session) {
+        throw new Error(
+          runtime.lastSyncError ?? `Account "${input.accountId}" session is not ready`
+        )
+      }
       await runtime.session.enqueueTask(async ({ client, signal }) => {
         await exec(client, signal)
       })
-    } else {
-      await this.runWithManualShortConnection(runtime, [folder], exec)
     }
 
     if (!result) {

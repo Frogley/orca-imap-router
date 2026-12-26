@@ -136,9 +136,40 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function sanitizeCliText(value: string, maxChars = MAX_ERROR_MESSAGE_CHARS): string {
-  const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const cleaned = value
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    // Redact emails, secret-like tokens, and absolute local paths before returning or persisting.
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[email]')
+    .replace(/\b(?:Bearer\s+)?(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}\b/gi, '[redacted]')
+    .replace(/\b(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/(?:\/[A-Za-z0-9._-]+){3,}|[A-Za-z]:\\(?:[^\\\s]+\\?){2,}/g, '[path]')
+    .trim()
   if (cleaned.length <= maxChars) return cleaned
   return `${cleaned.slice(0, maxChars - 1)}…`
+}
+
+function fixedCliErrorMessage(code: OrcaCliErrorCode): string {
+  switch (code) {
+    case 'cli_unavailable':
+      return 'Orca CLI executable is unavailable'
+    case 'cli_timeout':
+      return 'Orca CLI request timed out'
+    case 'cli_output_limit':
+      return 'Orca CLI output exceeded configured limit'
+    case 'cli_invalid_json':
+      return 'Orca CLI returned invalid JSON output'
+    case 'cli_invalid_envelope':
+      return 'Orca CLI returned an invalid response envelope'
+    case 'cli_rejected':
+      return 'Orca CLI rejected the request'
+    case 'cli_schema_mismatch':
+      return 'Orca CLI response schema did not match expected confirmation fields'
+    case 'target_unavailable':
+      return 'Target bot, chat, or session is unavailable or closed'
+    case 'dispatch_uncertain':
+      return 'Delivery status could not be confirmed; manual verification required'
+  }
 }
 
 function assertSafeArgValue(label: string, value: string): string {
@@ -197,9 +228,21 @@ function buildSafeChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.Pro
   return out
 }
 
-export function createSpawnProcessRunner(): ProcessRunner {
+export function createSpawnProcessRunner(options?: { postExitGraceMs?: number }): ProcessRunner {
+  const postExitGraceMs = options?.postExitGraceMs ?? 100
   return (request: ProcessRunRequest) =>
     new Promise<ProcessRunResult>((resolve) => {
+      if (request.signal?.aborted) {
+        resolve({
+          exitCode: null,
+          signal: null,
+          stdout: '',
+          stderr: '',
+          timedOut: true,
+          outputLimitExceeded: false
+        })
+        return
+      }
       // Always enforce the environment allowlist at spawn boundary even when caller supplies `env`.
       const child = spawn(request.executable, [...request.args], {
         shell: false,
@@ -215,9 +258,12 @@ export function createSpawnProcessRunner(): ProcessRunner {
       let timedOut = false
       let outputLimitExceeded = false
       let exited = false
+      let exitCode: number | null = null
+      let exitSignal: NodeJS.Signals | null = null
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | null = null
       let forceSettleTimer: ReturnType<typeof setTimeout> | null = null
+      let postExitTimer: ReturnType<typeof setTimeout> | null = null
 
       const finish = (result: ProcessRunResult) => {
         if (settled) return
@@ -225,11 +271,37 @@ export function createSpawnProcessRunner(): ProcessRunner {
         clearTimeout(timeoutTimer)
         if (killTimer) clearTimeout(killTimer)
         if (forceSettleTimer) clearTimeout(forceSettleTimer)
+        if (postExitTimer) clearTimeout(postExitTimer)
         request.signal?.removeEventListener('abort', onAbort)
         resolve(result)
       }
 
+      const forceCloseAndSettle = () => {
+        if (settled) return
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        child.stdin?.destroy()
+        finish({
+          exitCode: exitCode ?? child.exitCode,
+          signal: exitSignal ?? child.signalCode,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+          timedOut,
+          outputLimitExceeded
+        })
+      }
+
+      const scheduleForceSettle = (delayMs: number) => {
+        if (!forceSettleTimer && !settled) {
+          forceSettleTimer = setTimeout(forceCloseAndSettle, delayMs)
+          forceSettleTimer.unref?.()
+        }
+      }
+
       const stopChild = () => {
+        // Always schedule forced stdio teardown/settlement even if direct child already exited
+        // (descendant processes may keep inherited stdout/stderr pipes open).
+        scheduleForceSettle(exited ? postExitGraceMs : 1500)
         if (exited) return
         try {
           child.kill('SIGTERM')
@@ -247,24 +319,6 @@ export function createSpawnProcessRunner(): ProcessRunner {
             }
           }, 500)
           killTimer.unref?.()
-        }
-        if (!forceSettleTimer) {
-          forceSettleTimer = setTimeout(() => {
-            if (!settled) {
-              child.stdout?.destroy()
-              child.stderr?.destroy()
-              child.stdin?.destroy()
-              finish({
-                exitCode: child.exitCode,
-                signal: child.signalCode,
-                stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-                stderr: Buffer.concat(stderrChunks).toString('utf8'),
-                timedOut,
-                outputLimitExceeded
-              })
-            }
-          }, 1500)
-          forceSettleTimer.unref?.()
         }
       }
 
@@ -309,8 +363,15 @@ export function createSpawnProcessRunner(): ProcessRunner {
         stderrChunks.push(chunk)
       })
 
-      child.on('exit', () => {
+      child.on('exit', (code, sig) => {
         exited = true
+        exitCode = code
+        exitSignal = sig
+        // Bound waiting for `close` when grandchildren inherit stdout/stderr pipes.
+        if (!postExitTimer && !settled) {
+          postExitTimer = setTimeout(forceCloseAndSettle, postExitGraceMs)
+          postExitTimer.unref?.()
+        }
       })
 
       child.on('error', (err: NodeJS.ErrnoException) => {
@@ -422,26 +483,20 @@ function defaultIsLocalBot(
   if ((idLower && unreachableSet.has(idLower)) || (nameLower && unreachableSet.has(nameLower))) {
     return false
   }
-  // Reject explicit remote markers without guessing the semantics of `linked` or `paused`.
-  if (rawBot.remote === true || rawBot.paired === true) return false
+  // Verified host envelope: local bots carry no remote marker fields; only remote paired bots do.
+  if (rawBot.remote === true || rawBot.paired === true || rawBot.local === false) return false
   if (typeof rawBot.location === 'string' && rawBot.location.trim().toLowerCase() !== 'local') {
     return false
   }
-  if (typeof rawBot.scope === 'string' && rawBot.scope.trim().toLowerCase() !== 'local') {
+  if (typeof rawBot.scope === 'string' && rawBot.scope.trim().toLowerCase() === 'remote') {
     return false
   }
-  for (const key of ['server', 'onServer', 'client', 'onClient', 'peer', 'host']) {
+  for (const key of ['server', 'onServer', 'client', 'onClient', 'on', 'peer', 'host', 'hostId', 'remoteHost']) {
     if (typeof rawBot[key] === 'string' && rawBot[key].trim().length > 0) {
       return false
     }
   }
-  // Fail closed: require explicit positive local-origin marker unless caller supplies a verified filter.
-  const hasExplicitLocalOrigin =
-    rawBot.remote === false ||
-    rawBot.paired === false ||
-    (typeof rawBot.location === 'string' && rawBot.location.trim().toLowerCase() === 'local') ||
-    (typeof rawBot.scope === 'string' && rawBot.scope.trim().toLowerCase() === 'local')
-  return hasExplicitLocalOrigin
+  return true
 }
 
 function parseBotListEnvelope(
@@ -450,11 +505,10 @@ function parseBotListEnvelope(
   localBotFilter: (rawBot: Record<string, unknown>, unreachable: unknown) => boolean
 ): BotListResult {
   if (!envelope.ok) {
-    const msg = extractEnvelopeErrorText(envelope, stderr)
-    throw new OrcaCliError('cli_rejected', msg, false)
+    throw new OrcaCliError('cli_rejected', fixedCliErrorMessage('cli_rejected'), false)
   }
   if (!isRecord(envelope.result) || !Array.isArray(envelope.result.bots)) {
-    throw new OrcaCliError('cli_schema_mismatch', 'bot list result.bots must be an array', false)
+    throw new OrcaCliError('cli_schema_mismatch', fixedCliErrorMessage('cli_schema_mismatch'), false)
   }
 
   const rawBots = envelope.result.bots
@@ -464,12 +518,19 @@ function parseBotListEnvelope(
   let invalidCount = 0
 
   for (const item of rawBots) {
+    // Verified host schema: `linked` is `string[]` (also stay compatible with legacy boolean).
+    const linkedVal =
+      isRecord(item) && Array.isArray(item.linked)
+        ? item.linked.length > 0
+        : isRecord(item) && typeof item.linked === 'boolean'
+          ? item.linked
+          : null
     if (
       !isRecord(item) ||
       !isNonEmptyString(item.id) ||
       !isNonEmptyString(item.name) ||
       typeof item.paused !== 'boolean' ||
-      typeof item.linked !== 'boolean'
+      linkedVal === null
     ) {
       invalidCount += 1
       warnings.push('bot_entry_invalid_fields_skipped')
@@ -484,28 +545,26 @@ function parseBotListEnvelope(
       id: item.id,
       name: item.name,
       paused: item.paused,
-      linked: item.linked
+      linked: linkedVal
     })
   }
 
   if (rawBots.length > 0 && invalidCount === rawBots.length) {
     throw new OrcaCliError(
       'cli_schema_mismatch',
-      'All entries in result.bots failed required field validation',
+      fixedCliErrorMessage('cli_schema_mismatch'),
       false
     )
   }
+  void stderr
   return { bots, warnings }
 }
 
 function parseChatListEnvelope(envelope: CliEnvelope, stderr: string): ChatListResult {
   if (!envelope.ok) {
-    const msg = extractEnvelopeErrorText(envelope, stderr)
-    throw new OrcaCliError(
-      isTargetUnavailableMessage(msg) ? 'target_unavailable' : 'cli_rejected',
-      msg,
-      false
-    )
+    const rawMsg = extractEnvelopeErrorText(envelope, stderr)
+    const code = isTargetUnavailableMessage(rawMsg) ? 'target_unavailable' : 'cli_rejected'
+    throw new OrcaCliError(code, fixedCliErrorMessage(code), false)
   }
   if (!isRecord(envelope.result) || !Array.isArray(envelope.result.chats)) {
     throw new OrcaCliError('cli_schema_mismatch', 'bot chats result.chats must be an array', false)
@@ -611,50 +670,63 @@ function extractReplayableRequestId(resultObj: Record<string, unknown>): string 
   return undefined
 }
 
-function hasExplicitDeliveryConfirmation(resultObj: Record<string, unknown>): boolean {
-  if (
+const DENIAL_STATUSES = new Set([
+  'failed',
+  'rejected',
+  'error',
+  'cancelled',
+  'canceled',
+  'denied',
+  'aborted',
+  'queued_failed'
+])
+const UNCERTAIN_STATUSES = new Set(['unknown', 'uncertain', 'pending'])
+const POSITIVE_STATUSES = new Set(['accepted', 'delivered', 'queued', 'sent'])
+
+function classifyDeliveryEnvelopeResult(resultObj: Record<string, unknown>):
+  | { kind: 'accepted' }
+  | { kind: 'failed'; code: OrcaCliErrorCode; error: string }
+  | { kind: 'uncertain'; code: OrcaCliErrorCode; error: string } {
+  const hasDenialFlag =
+    resultObj.ok === false ||
+    resultObj.accepted === false ||
+    resultObj.delivered === false ||
+    resultObj.sent === false ||
+    resultObj.queued === false
+  const hasPositiveFlag =
     resultObj.accepted === true ||
     resultObj.delivered === true ||
-    resultObj.queued === true ||
-    resultObj.sent === true
-  ) {
-    return true
+    resultObj.sent === true ||
+    resultObj.queued === true
+
+  const rawStatus = typeof resultObj.status === 'string' ? resultObj.status.trim().toLowerCase() : null
+  const isDenialStatus = rawStatus !== null && DENIAL_STATUSES.has(rawStatus)
+  const isUncertainStatus = rawStatus !== null && UNCERTAIN_STATUSES.has(rawStatus)
+  const isPositiveStatus = rawStatus !== null && POSITIVE_STATUSES.has(rawStatus)
+  const hasUnknownStatus =
+    rawStatus !== null && !isDenialStatus && !isUncertainStatus && !isPositiveStatus
+
+  // Reject contradictory or negative signals before ever trusting messageId/receiptId.
+  if (hasDenialFlag || isDenialStatus) {
+    const rawMsg = typeof resultObj.error === 'string' ? resultObj.error : ''
+    const code = isTargetUnavailableMessage(rawMsg) ? 'target_unavailable' : 'cli_rejected'
+    return { kind: 'failed', code, error: fixedCliErrorMessage(code) }
   }
-  if (typeof resultObj.status === 'string') {
-    const normalized = resultObj.status.trim().toLowerCase()
-    if (
-      normalized === 'accepted' ||
-      normalized === 'delivered' ||
-      normalized === 'queued' ||
-      normalized === 'sent'
-    ) {
-      return true
+  if (isUncertainStatus || hasUnknownStatus) {
+    return {
+      kind: 'uncertain',
+      code: 'dispatch_uncertain',
+      error: fixedCliErrorMessage('dispatch_uncertain')
     }
   }
-  return extractReceiptId(resultObj) !== undefined
-}
-
-function isExplicitDeliveryRejection(resultObj: Record<string, unknown>): string | null {
-  if (resultObj.ok === false || resultObj.accepted === false || resultObj.delivered === false) {
-    return typeof resultObj.error === 'string' && resultObj.error.trim()
-      ? sanitizeCliText(resultObj.error)
-      : 'CLI result reported delivery rejected'
+  if (hasPositiveFlag || isPositiveStatus || extractReceiptId(resultObj) !== undefined) {
+    return { kind: 'accepted' }
   }
-  if (typeof resultObj.status === 'string') {
-    const normalized = resultObj.status.trim().toLowerCase()
-    if (normalized === 'failed' || normalized === 'rejected' || normalized === 'error') {
-      return typeof resultObj.error === 'string' && resultObj.error.trim()
-        ? sanitizeCliText(resultObj.error)
-        : `CLI result status "${normalized}"`
-    }
+  return {
+    kind: 'uncertain',
+    code: 'cli_schema_mismatch',
+    error: fixedCliErrorMessage('cli_schema_mismatch')
   }
-  return null
-}
-
-function isExplicitUncertainStatus(resultObj: Record<string, unknown>): boolean {
-  if (typeof resultObj.status !== 'string') return false
-  const normalized = resultObj.status.trim().toLowerCase()
-  return normalized === 'unknown' || normalized === 'uncertain' || normalized === 'pending'
 }
 
 export class DefaultOrcaCliClient implements OrcaCliClient {
@@ -676,7 +748,8 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
     this.maxStdoutBytes = options.maxStdoutBytes ?? MAX_CLI_STDOUT_BYTES
     this.maxStderrBytes = options.maxStderrBytes ?? MAX_CLI_STDERR_BYTES
     this.localBotFilter = options.localBotFilter ?? defaultIsLocalBot
-    this.verifyTargetBeforeSend = options.verifyTargetBeforeSend ?? false
+    // Default ON per verified host envelope; callers/tests may explicitly pass false.
+    this.verifyTargetBeforeSend = options.verifyTargetBeforeSend ?? true
     this.env = options.env
   }
 
@@ -796,11 +869,18 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       signal
     })
 
+    if (signal?.aborted) {
+      return {
+        status: 'failed',
+        errorCode: 'cli_timeout',
+        error: fixedCliErrorMessage('cli_timeout')
+      }
+    }
     if (res.spawnErrorCode) {
       return {
         status: 'failed',
         errorCode: 'cli_unavailable',
-        error: `CLI unavailable (${res.spawnErrorCode})`
+        error: fixedCliErrorMessage('cli_unavailable')
       }
     }
     if (res.timedOut) {
@@ -822,9 +902,7 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       return {
         status: 'uncertain',
         errorCode: 'dispatch_uncertain',
-        error: res.stderr.trim()
-          ? sanitizeCliText(res.stderr)
-          : `CLI exited (${String(res.exitCode)}) without JSON receipt`
+        error: fixedCliErrorMessage('dispatch_uncertain')
       }
     }
 
@@ -832,40 +910,40 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
     try {
       envelope = parseEnvelope(res.stdout)
     } catch (err) {
+      const code = err instanceof OrcaCliError ? err.code : 'cli_invalid_json'
       return {
         status: 'uncertain',
-        errorCode: err instanceof OrcaCliError ? err.code : 'cli_invalid_json',
-        error: sanitizeCliText(err instanceof Error ? err.message : String(err))
+        errorCode: code,
+        error: fixedCliErrorMessage(code)
       }
     }
 
     if (!envelope.ok) {
-      const msg = extractEnvelopeErrorText(envelope, res.stderr)
+      const rawMsg = extractEnvelopeErrorText(envelope, res.stderr)
+      const code = isTargetUnavailableMessage(rawMsg) ? 'target_unavailable' : 'cli_rejected'
       return {
         status: 'failed',
-        errorCode: isTargetUnavailableMessage(msg) ? 'target_unavailable' : 'cli_rejected',
-        error: msg
+        errorCode: code,
+        error: fixedCliErrorMessage(code)
       }
     }
 
-    // Never treat exit code 0 or an unconfirmed object result as accepted delivery.
+    // Never treat exit code 0 or an unconfirmed/contradictory object result as accepted delivery.
     if (!isRecord(envelope.result)) {
       return {
         status: 'uncertain',
         errorCode: 'cli_schema_mismatch',
-        error: 'CLI envelope ok=true missing structured result object'
+        error: fixedCliErrorMessage('cli_schema_mismatch')
       }
     }
 
     const replayRequestId = extractReplayableRequestId(envelope.result)
-    const rejectionReason = isExplicitDeliveryRejection(envelope.result)
-    if (rejectionReason) {
+    const classified = classifyDeliveryEnvelopeResult(envelope.result)
+    if (classified.kind === 'failed') {
       return {
         status: 'failed',
-        errorCode: isTargetUnavailableMessage(rejectionReason)
-          ? 'target_unavailable'
-          : 'cli_rejected',
-        error: rejectionReason
+        errorCode: classified.code,
+        error: classified.error
       }
     }
 
@@ -873,20 +951,16 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       return {
         status: 'uncertain',
         errorCode: 'dispatch_uncertain',
-        error: `CLI exited with non-zero code ${String(res.exitCode)} despite ok envelope`,
+        error: fixedCliErrorMessage('dispatch_uncertain'),
         ...(replayRequestId ? { requestId: replayRequestId } : {})
       }
     }
 
-    if (isExplicitUncertainStatus(envelope.result) || !hasExplicitDeliveryConfirmation(envelope.result)) {
+    if (classified.kind === 'uncertain') {
       return {
         status: 'uncertain',
-        errorCode: isExplicitUncertainStatus(envelope.result)
-          ? 'dispatch_uncertain'
-          : 'cli_schema_mismatch',
-        error: isExplicitUncertainStatus(envelope.result)
-          ? 'CLI result reported uncertain delivery status'
-          : 'CLI result lacked verified delivery confirmation fields',
+        errorCode: classified.code,
+        error: classified.error,
         ...(replayRequestId ? { requestId: replayRequestId } : {})
       }
     }

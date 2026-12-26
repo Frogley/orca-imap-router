@@ -515,3 +515,71 @@ test('fails closed without protection adapter, enforces shard byte limits, compe
   assert.deepEqual(rec.recoveredIds, ['rec-no-idx'])
   assert.equal((await store.getDispatchRecord('rec-no-idx'))?.status, 'uncertain')
 })
+
+test('R06 recovers 100 healthy accepted records in O(N) with zero redundant storage writes', async () => {
+  const storageMap = new Map<string, unknown>()
+  const secretMap = new Map<string, string>()
+  let writeCount = 0
+  let keyScans = 0
+  const storage: StoragePort = {
+    async get(key) {
+      return storageMap.has(key) ? structuredClone(storageMap.get(key)) : null
+    },
+    async set(key, value) {
+      writeCount += 1
+      storageMap.set(key, structuredClone(value))
+    },
+    async keys() {
+      keyScans += 1
+      return Array.from(storageMap.keys())
+    }
+  }
+  const secrets: SecretsPort = {
+    async get(key) {
+      return secretMap.get(key) ?? null
+    },
+    async set(key, value) {
+      secretMap.set(key, value)
+    },
+    async delete(key) {
+      secretMap.delete(key)
+    }
+  }
+  const store = new RouterStore({
+    storage,
+    secrets,
+    getSecretProtection: async () => 'os-keyring',
+    dispatchIndexPageSize: 10
+  })
+
+  for (let i = 1; i <= 100; i++) {
+    await store.saveDispatchRecord({
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      id: `ok-${i}`,
+      archiveId: `arch-${i}`,
+      archiveDir: `/archive-root/item-${i}`,
+      metaPath: `/archive-root/item-${i}/mail-meta.json`,
+      ruleId: 'rule-1',
+      targetId: 't-local',
+      targetKind: 'local',
+      status: 'accepted',
+      markAsReadStatus: 'not_requested',
+      markAsReadError: null,
+      error: null,
+      createdAt: '2026-12-26T00:00:00.000Z',
+      updatedAt: '2026-12-26T00:00:00.000Z',
+      accountId: 'acc-1'
+    })
+  }
+  // Seed initial migration record once.
+  await store.recoverInFlightRecords()
+
+  // Measure steady-state recovery: 100 healthy accepted records must perform 0 writes and 1 keys scan.
+  writeCount = 0
+  keyScans = 0
+  const steady = await store.recoverInFlightRecords()
+  assert.deepEqual(steady.recoveredIds, [])
+  assert.equal(steady.repairedIndexCount, 0)
+  assert.equal(keyScans, 1)
+  assert.equal(writeCount, 0)
+})

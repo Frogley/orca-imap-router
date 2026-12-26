@@ -236,6 +236,29 @@ function buildHandoffInput(
   throw new Error('local target must not construct a CLI handoff input')
 }
 
+export const TRUNCATED_UNREAD_REASON = 'Truncated archive kept unread by default (O3)'
+
+const activeSendingRecordIds = new Set<string>()
+
+export function isDispatchRecordActive(recordId: string): boolean {
+  return activeSendingRecordIds.has(recordId)
+}
+
+export function getActiveSendingRecordIds(): ReadonlySet<string> {
+  return activeSendingRecordIds
+}
+
+function redactErrorText(message: string): string {
+  return message
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[email]')
+    .replace(/\b(?:Bearer\s+)?(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}\b/gi, '[redacted]')
+    .replace(/\b(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/(?:\/[A-Za-z0-9._-]+){3,}|[A-Za-z]:\\(?:[^\\\s]+\\?){2,}/g, '[path]')
+    .trim()
+    .slice(0, 256)
+}
+
 async function executeTarget(
   recordId: string,
   target: Phase2DispatchTarget,
@@ -252,109 +275,124 @@ async function executeTarget(
   if (options?.isStale?.() || options?.signal?.aborted) {
     throw new Error('Dispatch aborted before sending')
   }
-  await deps.store.updateDispatchRecord(recordId, (cur) => {
-    if (cur.status !== 'pending' && !(options?.retryRequestId && cur.status === 'uncertain')) {
-      throw new Error(`Invalid dispatch state transition: ${cur.status} -> sending`)
-    }
-    return {
-      ...cur,
-      status: 'sending',
-      error: null,
-      errorCode: undefined
-    }
-  })
-
-  if (target.kind === 'local') {
-    if (!target.notify) {
-      return deps.store.updateDispatchRecord(recordId, (cur) => ({
+  activeSendingRecordIds.add(recordId)
+  try {
+    await deps.store.updateDispatchRecord(recordId, (cur) => {
+      if (cur.status !== 'pending' && !(options?.retryRequestId && cur.status === 'uncertain')) {
+        throw new Error(`Invalid dispatch state transition: ${cur.status} -> sending`)
+      }
+      return {
         ...cur,
-        status: 'skipped',
+        status: 'sending',
         error: null,
         errorCode: undefined
-      }))
-    }
-    if (!deps.notify) {
+      }
+    })
+
+    // M19: re-check lifecycle/abort immediately after persisting `sending` before firing side effects.
+    if (options?.isStale?.() || options?.signal?.aborted) {
       return deps.store.updateDispatchRecord(recordId, (cur) => ({
         ...cur,
         status: 'failed',
-        errorCode: 'notification_unavailable',
-        error: 'Local notification handler is not configured'
+        errorCode: 'dispatch_aborted',
+        error: 'Dispatch cancelled before invoking target'
       }))
     }
-    try {
-      const title = meta.truncated ? '邮件已截断归档' : '新邮件已归档'
-      const body = `${sanitizeChatSubject(meta.message.subject)}${meta.truncated ? '（超限已截断，附件未落盘）' : ''}`
-      const res = await deps.notify({ title, body })
-      if (res.delivered) {
+
+    if (target.kind === 'local') {
+      if (!target.notify) {
         return deps.store.updateDispatchRecord(recordId, (cur) => ({
           ...cur,
-          status: 'accepted',
+          status: 'skipped',
           error: null,
           errorCode: undefined
         }))
       }
+      if (!deps.notify) {
+        return deps.store.updateDispatchRecord(recordId, (cur) => ({
+          ...cur,
+          status: 'failed',
+          errorCode: 'notification_unavailable',
+          error: 'Local notification handler is not configured'
+        }))
+      }
+      try {
+        const title = meta.truncated ? '邮件已截断归档' : '新邮件已归档'
+        const body = `${sanitizeChatSubject(meta.message.subject)}${meta.truncated ? '（超限已截断，附件未落盘）' : ''}`
+        const res = await deps.notify({ title, body })
+        if (res.delivered) {
+          return deps.store.updateDispatchRecord(recordId, (cur) => ({
+            ...cur,
+            status: 'accepted',
+            error: null,
+            errorCode: undefined
+          }))
+        }
+        return deps.store.updateDispatchRecord(recordId, (cur) => ({
+          ...cur,
+          status: 'failed',
+          errorCode: 'notification_failed',
+          error: res.error ? redactErrorText(res.error) : 'Desktop notification was not delivered'
+        }))
+      } catch (err) {
+        return deps.store.updateDispatchRecord(recordId, (cur) => ({
+          ...cur,
+          status: 'failed',
+          errorCode: 'notification_failed',
+          error: redactErrorText(err instanceof Error ? err.message : String(err))
+        }))
+      }
+    }
+
+    const handoff = buildHandoffInput(target, archiveDir, metaPath, meta, options?.retryRequestId)
+    let outcome
+    try {
+      outcome = await deps.cli.sendHandoff(handoff, options?.signal)
+    } catch {
       return deps.store.updateDispatchRecord(recordId, (cur) => ({
         ...cur,
-        status: 'failed',
-        errorCode: 'notification_failed',
-        error: res.error ?? 'Desktop notification was not delivered'
-      }))
-    } catch (err) {
-      return deps.store.updateDispatchRecord(recordId, (cur) => ({
-        ...cur,
-        status: 'failed',
-        errorCode: 'notification_failed',
-        error: err instanceof Error ? err.message : String(err)
+        status: 'uncertain',
+        errorCode: 'dispatch_uncertain',
+        error: 'CLI dispatch interrupted; delivery status is uncertain'
       }))
     }
-  }
 
-  const handoff = buildHandoffInput(target, archiveDir, metaPath, meta, options?.retryRequestId)
-  let outcome
-  try {
-    outcome = await deps.cli.sendHandoff(handoff, options?.signal)
-  } catch (err) {
+    if (outcome.status === 'accepted') {
+      return deps.store.updateDispatchRecord(recordId, (cur) => ({
+        ...cur,
+        status: 'accepted',
+        error: null,
+        errorCode: undefined,
+        ...(outcome.receiptId ? { receiptId: outcome.receiptId } : {}),
+        ...(outcome.requestId ? { requestId: outcome.requestId } : {})
+      }))
+    }
+
+    if (outcome.status === 'failed') {
+      return deps.store.updateDispatchRecord(recordId, (cur) => ({
+        ...cur,
+        status: 'failed',
+        errorCode: outcome.errorCode,
+        error: redactErrorText(outcome.error)
+      }))
+    }
+
     return deps.store.updateDispatchRecord(recordId, (cur) => ({
       ...cur,
       status: 'uncertain',
-      errorCode: 'dispatch_uncertain',
-      error: err instanceof Error ? err.message : String(err)
-    }))
-  }
-
-  if (outcome.status === 'accepted') {
-    return deps.store.updateDispatchRecord(recordId, (cur) => ({
-      ...cur,
-      status: 'accepted',
-      error: null,
-      errorCode: undefined,
-      ...(outcome.receiptId ? { receiptId: outcome.receiptId } : {}),
+      errorCode: outcome.errorCode,
+      error: redactErrorText(outcome.error),
       ...(outcome.requestId ? { requestId: outcome.requestId } : {})
     }))
+  } finally {
+    activeSendingRecordIds.delete(recordId)
   }
-
-  if (outcome.status === 'failed') {
-    return deps.store.updateDispatchRecord(recordId, (cur) => ({
-      ...cur,
-      status: 'failed',
-      errorCode: outcome.errorCode,
-      error: outcome.error
-    }))
-  }
-
-  return deps.store.updateDispatchRecord(recordId, (cur) => ({
-    ...cur,
-    status: 'uncertain',
-    errorCode: outcome.errorCode,
-    error: outcome.error,
-    ...(outcome.requestId ? { requestId: outcome.requestId } : {})
-  }))
 }
 
 /**
  * Execute the full dispatch state machine (`pending -> sending -> accepted/failed/uncertain/skipped`).
  * Explicitly rejects `automation` and `webhook` in Phase 2 without calling any CLI or network.
- * Guards state transitions strictly under the per-record lock.
+ * Guards state transitions strictly under the per-record lock across ALL target kinds.
  */
 export async function dispatchArchive(
   input: DispatchArchiveInput,
@@ -366,35 +404,8 @@ export async function dispatchArchive(
   const recordId = input.existingRecordId ?? idGen()
 
   return deps.store.withRecordLock(recordId, async () => {
-    if (!isPhase2DispatchTarget(input.target)) {
-      const failedRecord: DispatchRecord = {
-        schemaVersion: STORAGE_SCHEMA_VERSION,
-        id: recordId,
-        archiveId: input.archiveId,
-        archiveDir: input.archiveDir,
-        metaPath: input.metaPath,
-        ruleId: input.ruleId,
-        targetId: input.target.id,
-        targetKind: input.target.kind,
-        status: 'failed',
-        markAsReadStatus: input.initialMarkAsReadStatus ?? 'skipped',
-        markAsReadError: null,
-        errorCode: 'unsupported_target',
-        error: `Dispatch target kind "${input.target.kind}" is not supported in Phase 2`,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        accountId: input.meta.source.accountId,
-        folderId: input.meta.source.folderId,
-        uidValidity: input.meta.source.uidValidity,
-        uid: input.meta.source.uid,
-        attempt: input.attempt ?? 1,
-        ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
-        truncated: input.meta.truncated
-      }
-      return deps.store.saveDispatchRecord(failedRecord)
-    }
-
-    const targetSnapshot = cloneTargetSnapshot(input.target)
+    // M16: validate existing record status and identity BEFORE target-kind rejection so
+    // an unsupported target can never overwrite an already accepted/in-flight record.
     const existingRecord = input.existingRecordId
       ? await deps.store.getDispatchRecord(input.existingRecordId)
       : null
@@ -408,7 +419,43 @@ export async function dispatchArchive(
           `Dispatch record "${recordId}" is already in status "${existingRecord.status}"; refusing duplicate dispatch`
         )
       }
-    } else {
+    }
+
+    const markAsReadStatus: MarkAsReadStatus = input.meta.truncated
+      ? 'skipped'
+      : (input.initialMarkAsReadStatus ?? 'not_requested')
+    const markAsReadError: string | null = input.meta.truncated ? TRUNCATED_UNREAD_REASON : null
+
+    if (!isPhase2DispatchTarget(input.target)) {
+      const failedRecord: DispatchRecord = {
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        id: recordId,
+        archiveId: input.archiveId,
+        archiveDir: input.archiveDir,
+        metaPath: input.metaPath,
+        ruleId: input.ruleId,
+        targetId: input.target.id,
+        targetKind: input.target.kind,
+        status: 'failed',
+        markAsReadStatus: 'skipped',
+        markAsReadError,
+        errorCode: 'unsupported_target',
+        error: `Dispatch target kind "${input.target.kind}" is not supported in Phase 2`,
+        createdAt: existingRecord?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+        accountId: input.meta.source.accountId,
+        folderId: input.meta.source.folderId,
+        uidValidity: input.meta.source.uidValidity,
+        uid: input.meta.source.uid,
+        attempt: existingRecord?.attempt ?? input.attempt ?? 1,
+        ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
+        truncated: input.meta.truncated
+      }
+      return deps.store.saveDispatchRecord(failedRecord)
+    }
+
+    const targetSnapshot = cloneTargetSnapshot(input.target)
+    if (!existingRecord) {
       const initial: DispatchRecord = {
         schemaVersion: STORAGE_SCHEMA_VERSION,
         id: recordId,
@@ -419,8 +466,8 @@ export async function dispatchArchive(
         targetId: targetSnapshot.id,
         targetKind: targetSnapshot.kind,
         status: 'pending',
-        markAsReadStatus: input.initialMarkAsReadStatus ?? 'not_requested',
-        markAsReadError: null,
+        markAsReadStatus,
+        markAsReadError,
         error: null,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -455,7 +502,24 @@ export async function redispatchArchive(
   },
   deps: DispatchDeps
 ): Promise<DispatchRecord> {
+  // M16: fast-fail before waiting on the record lock if a dispatch is currently live/in-flight.
+  if (isDispatchRecordActive(input.recordId)) {
+    throw new Error(`Dispatch record "${input.recordId}" is currently sending; cannot redispatch an in-flight record`)
+  }
+  const peek = await deps.store.getDispatchRecord(input.recordId)
+  if (!peek) {
+    throw new Error(`Dispatch record "${input.recordId}" not found`)
+  }
+  if (peek.status === 'pending' || peek.status === 'sending') {
+    throw new Error(
+      `Dispatch record "${input.recordId}" is still "${peek.status}"; cannot redispatch an in-flight record`
+    )
+  }
+
   return deps.store.withRecordLock(input.recordId, async () => {
+    if (isDispatchRecordActive(input.recordId)) {
+      throw new Error(`Dispatch record "${input.recordId}" is currently sending; cannot redispatch an in-flight record`)
+    }
     const parent = await deps.store.getDispatchRecord(input.recordId)
     if (!parent) {
       throw new Error(`Dispatch record "${input.recordId}" not found`)

@@ -54,3 +54,18 @@ test('enforces link count, URL length, and scan byte budgets with warnings', () 
   assert.equal(tooLong.links.length, 0)
   assert.ok(tooLong.warnings.some((w) => w.startsWith('link_too_long_skipped')))
 })
+
+test('R07 preserves indices after Unicode expansion and M11 handles 32,768 unclosed anchors in linear time', () => {
+  const unicodeRes = extractMailLinks({
+    html: 'İ<a href="https://example.invalid/x">Link</a>'
+  })
+  assert.deepEqual(unicodeRes.links, [
+    { url: 'https://example.invalid/x', source: 'html', label: 'Link' }
+  ])
+
+  const unclosed = '<a href="x">'.repeat(32_768)
+  const started = Date.now()
+  extractMailLinks({ html: unclosed, maxScanBytes: 1024 * 1024 })
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 100, `Expected linear scan (<100ms), got ${elapsed}ms`)
+})

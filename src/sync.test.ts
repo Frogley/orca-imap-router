@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { test } from 'node:test'
 import { archiveMessage } from './archive.ts'
+import { retryUncertainRequest } from './dispatch.ts'
 import type { FetchBodyPartsOptions, FetchedBodyPartsResult, ImapExamineResult, MailSummary } from './mail/imap.ts'
 import type { ParsedMail } from './mail/mime.ts'
 import type { OrcaCliClient } from './orca-cli.ts'
@@ -15,6 +16,7 @@ import {
   type SyncImapClientLike
 } from './sync.ts'
 import {
+  DEFAULT_PROMPT_TEMPLATE,
   DEFAULT_SUBDIRECTORY_TEMPLATE,
   STORAGE_SCHEMA_VERSION,
   type RouterConfig,
@@ -720,4 +722,475 @@ test('aborts batch on mid-batch UIDVALIDITY change, honors per-rule fetch limit,
   assert.equal(bfM05.skippedOtherRuleCount, 1)
   assert.equal(m05Notified, 0)
   assert.equal((await store.getDispatchRecord('rec-pending-40'))?.status, 'pending')
+})
+
+test('covers B05 SELECT error UIDVALIDITY flip, M06 full upgrade, M08 full body end-anchor, M17 intent lock, M21 V2 intent, and R03 cross-check', async () => {
+  const root = await makeRoot('sync-r2-fixes')
+  const { store, storage, intents, config } = createHarness(root, { maxMessageBytes: 1024 })
+  const cli: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      return { status: 'accepted', receiptId: 'r-ok' }
+    }
+  }
+
+  // B05: markAsSeen triggers SELECT (UIDVALIDITY flips 500 -> 600), then putProcessedEntry throws.
+  // UID 2 MUST NOT be processed with UIDVALIDITY 500 summary.
+  const b05Store = new RouterStore({
+    storage: {
+      async get(k) {
+        return storage.get(k)
+      },
+      async set(k, v) {
+        if (k.includes('.500.')) {
+          const prev = await storage.get(k)
+          if (prev !== null && prev !== undefined && JSON.stringify(v).includes('"accepted"')) {
+            throw new Error('Injected shard persistence error after SELECT')
+          }
+        }
+        await storage.set(k, v)
+      },
+      async keys() {
+        return storage.keys()
+      }
+    },
+    secrets: { async get() { return null }, async set() {}, async delete() {} },
+    getSecretProtection: async () => 'os-keyring'
+  })
+  await b05Store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 500,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  let b05Examines = 0
+  const b05Fetched: number[] = []
+  const b05Res = await syncFolder({
+    config,
+    accountId: 'acc-1',
+    folder: config.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => {
+        b05Examines += 1
+        return { folder: 'INBOX', exists: 2, uidValidity: b05Examines >= 2 ? 600 : 500, uidNext: 3 }
+      },
+      searchUidsAfter: () => [1, 2],
+      summaries: new Map([
+        [1, makeSummary(1, 'priority 1')],
+        [2, makeSummary(2, 'priority 2')]
+      ]),
+      full: (uid) => {
+        b05Fetched.push(uid)
+        return makeParsed(uid, `priority ${uid}`)
+      },
+      markAsSeen: () => ({ marked: false, error: 'UIDVALIDITY mismatch' })
+    }),
+    deps: { store: b05Store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.equal(b05Res.uidValidityChanged, true)
+  assert.deepEqual(b05Fetched, [1])
+
+  // M06: 1 KiB rule misses via bounded_parts, 4 KiB rule hits 2 KiB mail and upgrades to full fetch.
+  const m06Cfg: RouterConfig = {
+    ...config,
+    archiveProfiles: [
+      { ...config.archiveProfiles[0], id: 'small', maxMessageBytes: 1024 },
+      { ...config.archiveProfiles[0], id: 'large', maxMessageBytes: 4096 }
+    ],
+    rules: [
+      {
+        ...config.rules[0],
+        id: 'r-small',
+        priority: 1,
+        archiveProfileId: 'small',
+        conditions: [{ field: 'body', operator: 'contains', value: 'only-small' }]
+      },
+      {
+        ...config.rules[1],
+        id: 'r-large',
+        priority: 2,
+        archiveProfileId: 'large',
+        conditions: [{ field: 'body', operator: 'contains', value: 'full-hit' }]
+      }
+    ]
+  }
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 700,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  const m06Trace: string[] = []
+  await syncFolder({
+    config: m06Cfg,
+    accountId: 'acc-1',
+    folder: m06Cfg.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 1, uidValidity: 700, uidNext: 2 }),
+      searchUidsAfter: () => [1],
+      summaries: new Map([[1, makeSummary(1, 'neutral', 2048)]]),
+      bodyParts: (uid) => {
+        m06Trace.push(`part:${uid}`)
+        return { uid, plainText: 'full-hit', html: null, searchableText: 'full-hit', bodyTruncated: false, warnings: [] }
+      },
+      full: (uid) => {
+        m06Trace.push(`full:${uid}`)
+        return { ...makeParsed(uid, 'neutral'), plainText: 'full-hit', searchableText: 'full-hit' }
+      }
+    }),
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.deepEqual(m06Trace, ['part:1', 'full:1'])
+  assert.equal((await store.getProcessedEntry('acc-1', 'inbox', 700, 1))?.truncated, false)
+
+  // M08: complete body with attachment_limit_exceeded allows `$` anchor match while keeping O3 truncated=true.
+  const m08Cfg: RouterConfig = {
+    ...config,
+    rules: [
+      {
+        ...config.rules[0],
+        id: 'r-end-body',
+        markAsRead: true,
+        conditions: [{ field: 'body', operator: 'regex', value: 'find$' }]
+      }
+    ]
+  }
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 800,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  let m08Seen = 0
+  await syncFolder({
+    config: m08Cfg,
+    accountId: 'acc-1',
+    folder: m08Cfg.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 1, uidValidity: 800, uidNext: 2 }),
+      searchUidsAfter: () => [1],
+      summaries: new Map([[1, makeSummary(1, 'many-att', 500)]]),
+      full: (uid) => ({
+        ...makeParsed(uid, 'many-att'),
+        plainText: 'find',
+        searchableText: 'find',
+        complete: false,
+        warnings: ['attachment_limit_exceeded: omitted']
+      }),
+      markAsSeen: () => {
+        m08Seen += 1
+        return { marked: true }
+      }
+    }),
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  const m08Entry = await store.getProcessedEntry('acc-1', 'inbox', 800, 1)
+  assert.equal(m08Entry?.truncated, true)
+  assert.equal(m08Entry?.markAsReadStatus, 'skipped')
+  assert.equal(m08Seen, 0)
+
+  // M21: V2 archive intent must NOT be silently ignored or overwritten.
+  await storage.set('router.v1.processed.5_acc-1.5_inbox.900.intent.1', { schemaVersion: 2 })
+  await assert.rejects(
+    () => intents.get('router.v1.processed.5_acc-1.5_inbox.900.intent.1'),
+    /unsupported schemaVersion/
+  )
+
+  // R03: mismatched processed shard entry pointing to another UID's record must fail with storage_corrupt.
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 950,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  await store.saveDispatchRecord({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    id: 'rec-uid-1',
+    archiveId: 'arch-uid-1',
+    archiveDir: '/archive-root/u1',
+    metaPath: '/archive-root/u1/mail-meta.json',
+    ruleId: 'rule-high',
+    targetId: 't-local',
+    targetKind: 'local',
+    status: 'pending',
+    markAsReadStatus: 'skipped',
+    markAsReadError: null,
+    error: null,
+    createdAt: '2026-12-26T02:00:00.000Z',
+    updatedAt: '2026-12-26T02:00:00.000Z',
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 950,
+    uid: 1
+  })
+  await store.putProcessedEntry('acc-1', 'inbox', 950, 2, {
+    key: 'acc-1:inbox:950:2',
+    archiveId: 'arch-uid-2',
+    archiveDir: '/archive-root/u2',
+    metaPath: '/archive-root/u2/mail-meta.json',
+    ruleId: 'rule-high',
+    recordId: 'rec-uid-1',
+    status: 'pending',
+    truncated: false,
+    markAsReadStatus: 'skipped',
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  const r03Res = await syncFolder({
+    config,
+    accountId: 'acc-1',
+    folder: config.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 2, uidValidity: 950, uidNext: 3 }),
+      searchUidsAfter: () => [2],
+      summaries: new Map([[2, makeSummary(2, 'priority 2')]])
+    }),
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.equal(r03Res.status, 'incomplete')
+  assert.ok(r03Res.error?.includes('conflicts'))
+})
+
+test('M17 keeps locked intent target after rule edit and refuses fallback after rule deletion; R04 skips active sending records', async () => {
+  const root = await makeRoot('sync-m17-r04')
+  const { store, intents, config } = createHarness(root)
+  const cliNoop: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      return { status: 'accepted', receiptId: 'r-ok' }
+    }
+  }
+
+  // M17a: intent locked to t-orig must still dispatch to t-orig even after rule-high target changed to t-changed.
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 960,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  const m17Bundle = await archiveMessage({
+    profile: config.archiveProfiles[0],
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 960, uid: 1 },
+    matchedRuleId: 'rule-high',
+    parsedMail: makeParsed(1, 'priority locked')
+  })
+  await intents.set('router.v1.processed.5_acc-1.5_inbox.960.intent.1', {
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    archiveId: m17Bundle.archiveId,
+    ruleId: 'rule-high',
+    recordId: 'rec-m17-orig',
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 960,
+    uid: 1,
+    dateIso: '2026-12-26T02:00:00.000Z',
+    archiveDir: m17Bundle.archiveDir,
+    metaPath: m17Bundle.metaPath,
+    targetSnapshot: { id: 't-orig', kind: 'local', notify: true },
+    markAsRead: false,
+    createdAt: '2026-12-26T02:00:00.000Z'
+  })
+  const editedConfig: RouterConfig = {
+    ...config,
+    rules: config.rules.map((r) =>
+      r.id === 'rule-high'
+        ? { ...r, target: { id: 't-changed', kind: 'local', notify: true } }
+        : r
+    )
+  }
+  const m17aRes = await syncFolder({
+    config: editedConfig,
+    accountId: 'acc-1',
+    folder: editedConfig.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 1, uidValidity: 960, uidNext: 2 }),
+      searchUidsAfter: () => [1],
+      summaries: new Map([[1, makeSummary(1, 'priority locked')]])
+    }),
+    deps: { store, cli: cliNoop, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.equal(m17aRes.status, 'complete')
+  assert.equal((await store.getDispatchRecord('rec-m17-orig'))?.targetId, 't-orig')
+
+  // M17b: intent locked to a deleted rule must return incomplete instead of switching to another rule.
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 961,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  const m17bBundle = await archiveMessage({
+    profile: config.archiveProfiles[0],
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 961, uid: 2 },
+    matchedRuleId: 'deleted-rule',
+    parsedMail: makeParsed(2, 'priority orphan')
+  })
+  await intents.set('router.v1.processed.5_acc-1.5_inbox.961.intent.2', {
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    archiveId: m17bBundle.archiveId,
+    ruleId: 'deleted-rule',
+    recordId: 'rec-m17-orphan',
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 961,
+    uid: 2,
+    dateIso: '2026-12-26T02:00:00.000Z',
+    archiveDir: m17bBundle.archiveDir,
+    metaPath: m17bBundle.metaPath,
+    targetSnapshot: { id: 't-orig', kind: 'local', notify: true },
+    markAsRead: false,
+    createdAt: '2026-12-26T02:00:00.000Z'
+  })
+  let m17bNotify = 0
+  const m17bRes = await syncFolder({
+    config,
+    accountId: 'acc-1',
+    folder: config.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 1, uidValidity: 961, uidNext: 3 }),
+      searchUidsAfter: () => [2],
+      summaries: new Map([[2, makeSummary(2, 'priority orphan')]])
+    }),
+    deps: {
+      store,
+      cli: cliNoop,
+      intents,
+      notify: async () => {
+        m17bNotify += 1
+        return { delivered: true }
+      }
+    }
+  })
+  assert.equal(m17bRes.status, 'incomplete')
+  assert.ok(m17bRes.error?.includes('archive_intent_rule_unavailable'))
+  assert.equal(m17bNotify, 0)
+
+  // R04: live concurrent retryUncertainRequest holding `sending` MUST NOT be clobbered to `uncertain`.
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 970,
+    lastUid: 0,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  const r04Bundle = await archiveMessage({
+    profile: config.archiveProfiles[0],
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 970, uid: 1 },
+    matchedRuleId: 'rule-high',
+    parsedMail: makeParsed(1, 'priority live retry')
+  })
+  await store.saveDispatchRecord({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    id: 'rec-r04-live',
+    archiveId: r04Bundle.archiveId,
+    archiveDir: r04Bundle.archiveDir,
+    metaPath: r04Bundle.metaPath,
+    ruleId: 'rule-high',
+    targetId: 't-bot-r04',
+    targetKind: 'bot',
+    targetSnapshot: { id: 't-bot-r04', kind: 'bot', botName: 'helper', chatMode: 'home', promptTemplate: DEFAULT_PROMPT_TEMPLATE },
+    status: 'uncertain',
+    requestId: 'retry-r04',
+    markAsReadStatus: 'skipped',
+    markAsReadError: null,
+    error: 'timed out',
+    createdAt: '2026-12-26T02:00:00.000Z',
+    updatedAt: '2026-12-26T02:00:00.000Z',
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 970,
+    uid: 1
+  })
+  await store.putProcessedEntry('acc-1', 'inbox', 970, 1, {
+    key: 'acc-1:inbox:970:1',
+    archiveId: r04Bundle.archiveId,
+    archiveDir: r04Bundle.archiveDir,
+    metaPath: r04Bundle.metaPath,
+    ruleId: 'rule-high',
+    recordId: 'rec-r04-live',
+    status: 'uncertain',
+    truncated: false,
+    markAsReadStatus: 'skipped',
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+
+  let markEntered!: () => void
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve
+  })
+  let releaseCli!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseCli = resolve
+  })
+  const liveCli: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      markEntered()
+      await gate
+      return { status: 'accepted', receiptId: 'r-r04-ok' }
+    }
+  }
+  const retryPromise = retryUncertainRequest(
+    { recordId: 'rec-r04-live', archiveRoot: root },
+    { store, cli: liveCli }
+  )
+  await entered
+  assert.equal((await store.getDispatchRecord('rec-r04-live'))?.status, 'sending')
+  await syncFolder({
+    config,
+    accountId: 'acc-1',
+    folder: config.accounts[0].folders[0],
+    client: createFakeClient({
+      examine: () => ({ folder: 'INBOX', exists: 1, uidValidity: 970, uidNext: 2 }),
+      searchUidsAfter: () => [1],
+      summaries: new Map([[1, makeSummary(1, 'priority live retry')]])
+    }),
+    deps: { store, cli: liveCli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.equal((await store.getDispatchRecord('rec-r04-live'))?.status, 'sending')
+  releaseCli()
+  const finished = await retryPromise
+  assert.equal(finished.status, 'accepted')
+  assert.equal((await store.getDispatchRecord('rec-r04-live'))?.status, 'accepted')
 })

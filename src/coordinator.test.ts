@@ -258,3 +258,52 @@ test('does not start session when account has no enabled folders and stops IDLE 
   await c2.stopAll(1500)
   assert.ok(Date.now() - started < 1400)
 })
+
+test('M22 auto mode never spawns a second short connection while initial secret resolution is in flight', async () => {
+  const { store, config } = createStoreWithAccount('auto', true)
+  let resolveSecret!: () => void
+  const origResolve = store.resolveAccountSecrets.bind(store)
+  store.resolveAccountSecrets = async (id) => {
+    await new Promise<void>((resolve) => {
+      resolveSecret = resolve
+    })
+    return origResolve(id)
+  }
+
+  let connects = 0
+  let maxActive = 0
+  let active = 0
+  const events: string[] = []
+  const coordinator = new AccountCoordinator({
+    store,
+    cli: noopCli,
+    createClient: () => {
+      const base = createFakeSyncClient(events, true, 0)
+      return {
+        ...base,
+        async connect() {
+          connects += 1
+          active += 1
+          maxActive = Math.max(maxActive, active)
+        },
+        async close() {
+          active = Math.max(0, active - 1)
+        },
+        destroy() {
+          active = Math.max(0, active - 1)
+        }
+      }
+    }
+  })
+
+  const reconcilePromise = coordinator.reconcile(config)
+  await new Promise((r) => setTimeout(r, 15))
+  const checkPromise = coordinator.triggerCheckNow('acc-1')
+  await new Promise((r) => setTimeout(r, 15))
+  resolveSecret()
+  await reconcilePromise
+  await checkPromise
+  assert.equal(connects, 1)
+  assert.equal(maxActive, 1)
+  await coordinator.stopAll(1500)
+})

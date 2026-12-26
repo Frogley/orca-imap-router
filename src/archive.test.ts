@@ -286,4 +286,45 @@ test('preserves temp artifacts on rename failure and persists truncated oversize
       }),
     (err: unknown) => err instanceof ArchiveError && err.code === 'symlink_escape'
   )
+
+  // M09: swapping tmpDir for a symlink during beforeRename must be rejected by dev/ino check.
+  const swapRoot = await makeRunRoot('archive-tmp-swap')
+  const outsideDir = await makeRunRoot('archive-tmp-outside')
+  await assert.rejects(
+    () =>
+      archiveMessage({
+        profile: makeProfile(swapRoot),
+        source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 1, uid: 17 },
+        matchedRuleId: 'rule-1',
+        parsedMail: makeParsedMail(),
+        hooks: {
+          beforeRename: async (tmpDir) => {
+            await fs.rename(tmpDir, `${tmpDir}-orig`)
+            await fs.symlink(outsideDir, tmpDir)
+          }
+        }
+      }),
+    (err: unknown) => err instanceof ArchiveError && err.code === 'symlink_escape'
+  )
+
+  // M10: emptying an archived body file must prevent reuse and readArchiveBundle.
+  const bodyRoot = await makeRunRoot('archive-empty-body')
+  const bodySrc = { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 1, uid: 18 }
+  const created = await archiveMessage({
+    profile: makeProfile(bodyRoot),
+    source: bodySrc,
+    matchedRuleId: 'rule-1',
+    parsedMail: makeParsedMail(),
+    internalDate: '2026-12-26T08:01:00Z'
+  })
+  await fs.writeFile(path.join(created.archiveDir, 'body.txt'), '')
+  await assert.rejects(
+    () =>
+      readArchiveBundle({
+        archiveRoot: bodyRoot,
+        archiveDir: created.archiveDir,
+        metaPath: created.metaPath
+      }),
+    (err: unknown) => err instanceof ArchiveError && err.code === 'archive_corrupt'
+  )
 })

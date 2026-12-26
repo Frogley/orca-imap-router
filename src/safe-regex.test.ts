@@ -22,8 +22,11 @@ test('rejects all forbidden ReDoS, backreference, lookaround, flag, and syntax p
     { pattern: '(a?)*' },
     { pattern: '(a|aa)+' },
     { pattern: '(aa?)+' },
+    { pattern: '(aa?|b)+' },
+    { pattern: '(ab?b?c)+' },
     { pattern: '(x|(a|aa))+' },
     { pattern: '(é|É)+', flags: 'i' },
+    { pattern: '(\\u212A|k)+', flags: 'iu' },
     { pattern: '(\\w+\\s*)+' },
     { pattern: 'a*a*a*b' },
     { pattern: 'a{1,1000000}' },
@@ -77,6 +80,19 @@ test('compiles and matches safe patterns with character classes, anchors, unicod
   if (emojiEsc.ok) {
     assert.equal(matchSafeRegex(emojiEsc.plan, '🚀', createMatchBudget()), 'matched')
     assert.equal(matchSafeRegex(emojiEsc.plan, '🚀!', createMatchBudget()), 'not_matched')
+  }
+
+  // M01: bidirectional Kelvin sign <-> ASCII k folding under iu flags.
+  const kelvin = compileSafeRegex('^\\u212A$', 'iu')
+  assert.equal(kelvin.ok, true)
+  if (kelvin.ok) {
+    assert.equal(matchSafeRegex(kelvin.plan, 'k', createMatchBudget()), 'matched')
+    assert.equal(matchSafeRegex(kelvin.plan, 'K', createMatchBudget()), 'matched')
+  }
+  const asciiK = compileSafeRegex('^k$', 'iu')
+  assert.equal(asciiK.ok, true)
+  if (asciiK.ok) {
+    assert.equal(matchSafeRegex(asciiK.plan, '\u212A', createMatchBudget()), 'matched')
   }
 })
 
