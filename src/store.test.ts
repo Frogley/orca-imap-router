@@ -583,3 +583,98 @@ test('R06 recovers 100 healthy accepted records in O(N) with zero redundant stor
   assert.equal(keyScans, 1)
   assert.equal(writeCount, 0)
 })
+
+test('binds enabled, priority, and name in empty-condition confirmation digest and moveRule swaps priorities across >25 rules', async () => {
+  const { store } = createMemoryPorts()
+  const savedAcc = await store.saveAccount({
+    expectedRevision: 0,
+    account: {
+      id: 'acc-mv',
+      label: 'Move Acc',
+      enabled: true,
+      preset: '163',
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      sendImapId: true,
+      syncMode: 'manual',
+      pollIntervalMinutes: 5,
+      folders: [{ id: 'inbox', name: 'INBOX', enabled: true }]
+    },
+    password: 'temp-auth-password'
+  })
+  let rev = (
+    await store.saveArchiveProfile({
+      expectedRevision: savedAcc.config.revision,
+      profile: {
+        id: 'prof-mv',
+        name: 'Default',
+        rootDirectory: '/archive-root',
+        subdirectoryTemplate: '{YYYY-MM}/{shortId}',
+        extractLinks: true,
+        saveInlineParts: false,
+        maxMessageBytes: 32 * 1024 * 1024
+      }
+    })
+  ).revision
+
+  const emptyBase = {
+    id: 'rule-empty-b2',
+    name: 'Catch All Disabled',
+    enabled: false,
+    priority: 100,
+    accountId: 'acc-mv',
+    folderIds: [],
+    allowedSenders: [],
+    blockedSenders: [],
+    matchMode: 'all' as const,
+    conditions: [],
+    archiveProfileId: 'prof-mv',
+    markAsRead: false,
+    target: { id: 't-local', kind: 'local' as const, notify: true }
+  }
+  const digest = computeRuleConfirmationDigest(emptyBase, rev)
+  for (const tampered of [
+    { ...emptyBase, enabled: true },
+    { ...emptyBase, priority: 1 },
+    { ...emptyBase, name: 'Different Name' }
+  ]) {
+    await assert.rejects(
+      () =>
+        store.saveRule({
+          expectedRevision: rev,
+          rule: tampered,
+          emptyConditionConfirmation: { digest, revision: rev }
+        }),
+      (err: unknown) => err instanceof StoreError && err.code === 'confirmation_required'
+    )
+  }
+
+  // Create 30 rules with distinct ascending priorities to verify moveRule works beyond 25-item page size.
+  for (let i = 0; i < 30; i += 1) {
+    rev = (
+      await store.saveRule({
+        expectedRevision: rev,
+        rule: {
+          ...emptyBase,
+          id: `rule-${i}`,
+          name: `Rule ${i}`,
+          enabled: true,
+          priority: (i + 1) * 10,
+          conditions: [{ field: 'subject', operator: 'contains', value: `k${i}` }]
+        }
+      })
+    ).revision
+  }
+
+  const moved = await store.moveRule({
+    expectedRevision: rev,
+    ruleId: 'rule-1',
+    direction: 'up'
+  })
+  const r0 = moved.rules.find((r) => r.id === 'rule-0')
+  const r1 = moved.rules.find((r) => r.id === 'rule-1')
+  assert.equal(r1?.priority, 10)
+  assert.equal(r0?.priority, 20)
+})

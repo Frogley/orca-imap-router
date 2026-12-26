@@ -73,6 +73,7 @@ type NoticeState = {
 type AccountDraft = {
   isNew: boolean
   expectedRevision: number
+  conflictRevision: number | null
   id: string
   label: string
   enabled: boolean
@@ -121,6 +122,7 @@ type RuleConditionDraft = {
 type RuleDraft = {
   isNew: boolean
   expectedRevision: number
+  conflictRevision: number | null
   id: string
   name: string
   enabled: boolean
@@ -146,6 +148,7 @@ type RuleDraft = {
 type ArchiveDraft = {
   isNew: boolean
   expectedRevision: number
+  conflictRevision: number | null
   id: string
   name: string
   rootDirectory: string
@@ -155,38 +158,41 @@ type ArchiveDraft = {
   maxMessageMiB: string
 }
 
-type PendingConfirmation =
-  | {
-      kind: 'empty_rule'
-      expectedRevision: number
-      digest: string
-      message: string
-      rulePayload: {
-        id: string
-        name: string
-        enabled: boolean
-        priority: number
-        accountId: string
-        folderIds: string[]
-        allowedSenders: string[]
-        blockedSenders: string[]
-        matchMode: 'all' | 'any'
-        conditions: MatchCondition[]
-        archiveProfileId: string
-        markAsRead: boolean
-        target: Phase2DispatchTarget
-      }
-    }
-  | {
-      kind: 'delete_account'
-      accountId: string
-      label: string
-      removeLinkedRules: boolean
-    }
-  | {
-      kind: 'uncertain_redispatch'
-      recordId: string
-    }
+type PendingEmptyRuleConfirmation = {
+  expectedRevision: number
+  digest: string
+  message: string
+  rulePayload: {
+    id: string
+    name: string
+    enabled: boolean
+    priority: number
+    accountId: string
+    folderIds: string[]
+    allowedSenders: string[]
+    blockedSenders: string[]
+    matchMode: 'all' | 'any'
+    conditions: MatchCondition[]
+    archiveProfileId: string
+    markAsRead: boolean
+    target: Phase2DispatchTarget
+  }
+}
+
+type PendingDeleteAccount = {
+  accountId: string
+  label: string
+  removeLinkedRules: boolean
+}
+
+type PendingDeleteArchive = {
+  profileId: string
+  name: string
+}
+
+type PendingUncertainRedispatch = {
+  recordId: string
+}
 
 type BackfillDraft = {
   accountId: string
@@ -226,13 +232,20 @@ const accountSecretAtom = atom<AccountSecretsMemory>({
 const rulePageAtom = atom<RulePageDto | null>(null)
 const ruleDraftAtom = atom<RuleDraft | null>(null)
 const archiveProfilesAtom = atom<ArchiveProfileDto[]>([])
+const archiveProfilesRevisionAtom = atom<number>(0)
 const archiveDraftAtom = atom<ArchiveDraft | null>(null)
 const recordPageAtom = atom<RecordPageDto | null>(null)
 const recordFilterStatusAtom = atom<string>('__all__')
 const recordFilterAccountAtom = atom<string>('')
 const recordFilterRuleAtom = atom<string>('')
 const selectedRecordDetailAtom = atom<RecordDetailDto | null>(null)
-const pendingConfirmationAtom = atom<PendingConfirmation | null>(null)
+
+// Split confirmation atoms so distinct confirmations never overwrite each other.
+const pendingEmptyRuleAtom = atom<PendingEmptyRuleConfirmation | null>(null)
+const pendingDeleteAccountAtom = atom<PendingDeleteAccount | null>(null)
+const pendingDeleteArchiveAtom = atom<PendingDeleteArchive | null>(null)
+const pendingUncertainRedispatchAtom = atom<PendingUncertainRedispatch | null>(null)
+
 const jobsAtom = atom<JobSnapshotDto[]>([])
 const botOptionsAtom = atom<BotOption[]>([])
 const chatOptionsAtom = atom<ChatOption[]>([])
@@ -260,12 +273,14 @@ const backfillDraftAtom = atom<BackfillDraft>({
 const clipboardFallbackPathAtom = atom<string | null>(null)
 const noticeAtom = atom<NoticeState | null>(null)
 const busyActionAtom = atom<string | null>(null)
-const redispatchingIdAtom = atom<string | null>(null)
+const redispatchingIdsAtom = atom<Record<string, true>>({})
 
 // Monotonic request counters to prevent stale async responses from overwriting newer state.
 let snapshotEventVersion = 0
 let accountListReqSeq = 0
+let accountEditReqSeq = 0
 let ruleListReqSeq = 0
+let archiveListReqSeq = 0
 let recordListReqSeq = 0
 let recordDetailReqSeq = 0
 let botListReqSeq = 0
@@ -320,6 +335,44 @@ const CONDITION_KIND_OPTIONS = [
   { value: 'attachmentExtension', label: '附件扩展名列表（逗号分隔）' },
   { value: 'hasAttachment', label: '是否包含附件' }
 ]
+
+const TERMINAL_JOB_STATUSES = new Set<JobSnapshotDto['status']>([
+  'completed',
+  'incomplete',
+  'failed',
+  'aborted'
+])
+
+function isTerminalJobStatus(status: JobSnapshotDto['status']): boolean {
+  return TERMINAL_JOB_STATUSES.has(status)
+}
+
+function choosePreferredJob(a: JobSnapshotDto, b: JobSnapshotDto): JobSnapshotDto {
+  const aTerm = isTerminalJobStatus(a.status)
+  const bTerm = isTerminalJobStatus(b.status)
+  if (aTerm && !bTerm) return a
+  if (bTerm && !aTerm) return b
+  const aTime = Date.parse(a.updatedAt) || 0
+  const bTime = Date.parse(b.updatedAt) || 0
+  return bTime >= aTime ? b : a
+}
+
+function mergeJobsList(
+  existing: readonly JobSnapshotDto[],
+  incoming: readonly JobSnapshotDto[]
+): JobSnapshotDto[] {
+  const byId = new Map<string, JobSnapshotDto>()
+  for (const job of existing) {
+    byId.set(job.jobId, job)
+  }
+  for (const job of incoming) {
+    const prev = byId.get(job.jobId)
+    byId.set(job.jobId, prev ? choosePreferredJob(prev, job) : job)
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+    .slice(0, 20)
+}
 
 function protectionBadge(status: SecretProtectionStatus | null): {
   tone: 'neutral' | 'success' | 'warning'
@@ -435,17 +488,17 @@ function clearDiagnosticSecrets(): void {
 }
 
 function mergeJob(next: JobSnapshotDto): void {
-  const current = read(jobsAtom)
-  const filtered = current.filter((item) => item.jobId !== next.jobId)
-  set(jobsAtom, [next, ...filtered].slice(0, 20))
+  set(jobsAtom, mergeJobsList(read(jobsAtom), [next]))
 }
 
 function newAccountDraft(configRevision: number): AccountDraft {
+  accountEditReqSeq += 1
   const preset = PROVIDER_PRESETS['163']
   clearAccountSecrets()
-  const draft: AccountDraft = {
+  return {
     isNew: true,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: nextLocalId('acc'),
     label: '',
     enabled: true,
@@ -469,7 +522,6 @@ function newAccountDraft(configRevision: number): AccountDraft {
     originalIdentityKey: '',
     originalProxyKey: 'none'
   }
-  return draft
 }
 
 function draftFromAccountEdit(dto: AccountEditDto, configRevision: number): AccountDraft {
@@ -477,6 +529,7 @@ function draftFromAccountEdit(dto: AccountEditDto, configRevision: number): Acco
   const draft: AccountDraft = {
     isNew: false,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: dto.id,
     label: dto.label,
     enabled: dto.enabled,
@@ -511,6 +564,7 @@ function newRuleDraft(configRevision: number): RuleDraft {
   return {
     isNew: true,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: nextLocalId('rule'),
     name: '',
     enabled: true,
@@ -554,6 +608,7 @@ function draftFromRule(rule: RuleDto, configRevision: number): RuleDraft {
   return {
     isNew: false,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: rule.id,
     name: rule.name,
     enabled: rule.enabled,
@@ -584,6 +639,7 @@ function newArchiveDraft(configRevision: number): ArchiveDraft {
   return {
     isNew: true,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: nextLocalId('profile'),
     name: '',
     rootDirectory: '',
@@ -598,6 +654,7 @@ function draftFromArchiveProfile(profile: ArchiveProfileDto, configRevision: num
   return {
     isNew: false,
     expectedRevision: configRevision,
+    conflictRevision: null,
     id: profile.id,
     name: profile.name,
     rootDirectory: profile.rootDirectory,
@@ -642,6 +699,10 @@ function buildConditionsFromDraft(drafts: readonly RuleConditionDraft[]): MatchC
   return out
 }
 
+function errorMessageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
 async function refreshAccounts(append = false): Promise<void> {
   accountListReqSeq += 1
   const seq = accountListReqSeq
@@ -665,7 +726,7 @@ async function refreshAccounts(append = false): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '读取账号列表失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   }
@@ -694,18 +755,28 @@ async function refreshRules(append = false): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '读取规则列表失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   }
 }
 
 async function refreshArchiveProfiles(): Promise<void> {
+  archiveListReqSeq += 1
+  const seq = archiveListReqSeq
   try {
     const res = await plugin.request('router.listArchiveProfiles')
+    if (seq !== archiveListReqSeq) return
     set(archiveProfilesAtom, res.items)
-  } catch {
-    // non-fatal during initial mount
+    set(archiveProfilesRevisionAtom, res.configRevision)
+  } catch (err) {
+    if (seq === archiveListReqSeq) {
+      set(noticeAtom, {
+        tone: 'danger',
+        title: '读取归档策略失败',
+        message: errorMessageOf(err)
+      })
+    }
   }
 }
 
@@ -744,7 +815,7 @@ async function refreshRecords(append = false): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '读取处理记录失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   }
@@ -764,7 +835,7 @@ async function refreshProtection(): Promise<void> {
     set(noticeAtom, {
       tone: 'danger',
       title: '钥匙串检测失败',
-      message: err instanceof Error ? err.message : String(err)
+      message: errorMessageOf(err)
     })
   } finally {
     set(busyActionAtom, null)
@@ -772,9 +843,14 @@ async function refreshProtection(): Promise<void> {
 }
 
 async function loadAccountForEdit(accountId: string): Promise<void> {
+  // Always wipe in-memory secrets immediately and invalidate any older in-flight edit request.
+  clearAccountSecrets()
+  accountEditReqSeq += 1
+  const seq = accountEditReqSeq
   set(busyActionAtom, 'load-account')
   try {
     const res = await plugin.request('router.getAccount', { accountId })
+    if (seq !== accountEditReqSeq) return
     if (!res.account) {
       set(noticeAtom, { tone: 'warning', title: '未找到账号', message: '该账号可能已被删除。' })
       return
@@ -782,19 +858,24 @@ async function loadAccountForEdit(accountId: string): Promise<void> {
     set(accountDraftAtom, draftFromAccountEdit(res.account, res.configRevision))
     set(noticeAtom, null)
   } catch (err) {
-    set(noticeAtom, {
-      tone: 'danger',
-      title: '读取账号编辑详情失败',
-      message: err instanceof Error ? err.message : String(err)
-    })
+    if (seq === accountEditReqSeq) {
+      set(noticeAtom, {
+        tone: 'danger',
+        title: '读取账号编辑详情失败',
+        message: errorMessageOf(err)
+      })
+    }
   } finally {
-    set(busyActionAtom, null)
+    if (seq === accountEditReqSeq) {
+      set(busyActionAtom, null)
+    }
   }
 }
 
-async function saveAccountDraft(): Promise<void> {
+async function saveAccountDraft(overrideRevision?: number): Promise<void> {
   const draft = read(accountDraftAtom)
   if (!draft) return
+  const expectedRevision = overrideRevision ?? draft.expectedRevision
   const secrets = read(accountSecretAtom)
   const portNum = Number(draft.port.trim())
   const pollNum = Number(draft.pollIntervalMinutes.trim())
@@ -855,7 +936,7 @@ async function saveAccountDraft(): Promise<void> {
   set(busyActionAtom, 'save-account')
   try {
     const res = await plugin.request('router.saveAccount', {
-      expectedRevision: draft.expectedRevision,
+      expectedRevision,
       account: {
         id: draft.id.trim(),
         label: draft.label.trim(),
@@ -882,10 +963,11 @@ async function saveAccountDraft(): Promise<void> {
       return
     }
     if (res.status === 'conflict') {
+      set(accountDraftAtom, { ...draft, conflictRevision: res.currentRevision })
       set(noticeAtom, {
         tone: 'warning',
         title: `配置版本冲突（当前 v${res.currentRevision}）`,
-        message: '已保留你的编辑草稿。请核对最新列表后点击重新提交或取消。'
+        message: '已保留你的编辑草稿。可点击「采用最新版本并重试提交」，若涉及新建或修改连接标识请先重新输入授权码。'
       })
       return
     }
@@ -898,7 +980,7 @@ async function saveAccountDraft(): Promise<void> {
     set(noticeAtom, {
       tone: 'danger',
       title: '保存账号失败',
-      message: err instanceof Error ? err.message : String(err)
+      message: errorMessageOf(err)
     })
   } finally {
     clearAccountSecrets()
@@ -925,14 +1007,20 @@ async function toggleAccountEnabled(account: AccountSummaryDto): Promise<void> {
     } else {
       set(noticeAtom, { tone: 'warning', title: '更新账号状态失败', message: res.message })
     }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '更新账号状态失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
 }
 
 async function confirmDeleteAccount(): Promise<void> {
-  const pending = read(pendingConfirmationAtom)
-  if (!pending || pending.kind !== 'delete_account') return
+  const pending = read(pendingDeleteAccountAtom)
+  if (!pending) return
   const revision = read(accountPageAtom)?.configRevision ?? read(snapshotAtom)?.configRevision ?? 0
   set(busyActionAtom, 'delete-account')
   try {
@@ -941,7 +1029,7 @@ async function confirmDeleteAccount(): Promise<void> {
       expectedRevision: revision,
       removeLinkedRules: pending.removeLinkedRules
     })
-    set(pendingConfirmationAtom, null)
+    set(pendingDeleteAccountAtom, null)
     if (res.status === 'ok') {
       set(noticeAtom, { tone: 'success', title: '账号已删除', message: '历史归档与派发记录已保留。' })
       await refreshAccounts(false)
@@ -949,6 +1037,12 @@ async function confirmDeleteAccount(): Promise<void> {
     } else {
       set(noticeAtom, { tone: 'warning', title: '删除账号失败', message: res.message })
     }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '删除账号失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
@@ -967,7 +1061,7 @@ async function triggerCheckNow(accountId: string): Promise<void> {
     set(noticeAtom, {
       tone: 'danger',
       title: '提交立即检查失败',
-      message: err instanceof Error ? err.message : String(err)
+      message: errorMessageOf(err)
     })
   } finally {
     set(busyActionAtom, null)
@@ -1002,7 +1096,7 @@ async function submitBackfill(): Promise<void> {
     set(noticeAtom, {
       tone: 'danger',
       title: '提交补扫失败',
-      message: err instanceof Error ? err.message : String(err)
+      message: errorMessageOf(err)
     })
   } finally {
     set(busyActionAtom, null)
@@ -1029,7 +1123,7 @@ async function runSavedAccountDiagnostic(accountId: string): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '诊断请求失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   } finally {
@@ -1086,7 +1180,7 @@ async function runAdHocDiagnostic(): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '诊断请求失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   } finally {
@@ -1106,8 +1200,18 @@ async function refreshBots(): Promise<void> {
     if (res.errorSummary) {
       set(noticeAtom, { tone: 'warning', title: 'Bot 列表提示', message: res.errorSummary })
     }
+  } catch (err) {
+    if (seq === botListReqSeq) {
+      set(noticeAtom, {
+        tone: 'danger',
+        title: '读取 Bot 列表失败',
+        message: errorMessageOf(err)
+      })
+    }
   } finally {
-    set(busyActionAtom, null)
+    if (seq === botListReqSeq) {
+      set(busyActionAtom, null)
+    }
   }
 }
 
@@ -1123,18 +1227,31 @@ async function refreshBotChats(botName: string): Promise<void> {
     if (res.errorSummary) {
       set(noticeAtom, { tone: 'warning', title: '会话列表提示', message: res.errorSummary })
     }
+  } catch (err) {
+    if (seq === chatListReqSeq) {
+      set(noticeAtom, {
+        tone: 'danger',
+        title: '读取会话列表失败',
+        message: errorMessageOf(err)
+      })
+    }
   } finally {
-    set(busyActionAtom, null)
+    if (seq === chatListReqSeq) {
+      set(busyActionAtom, null)
+    }
   }
 }
 
-async function submitRuleDraft(confirmation?: {
-  digest: string
-  revision: number
-  payload?: Extract<PendingConfirmation, { kind: 'empty_rule' }>['rulePayload']
-}): Promise<void> {
+async function submitRuleDraft(
+  confirmation?: {
+    digest: string
+    revision: number
+    payload?: PendingEmptyRuleConfirmation['rulePayload']
+  },
+  overrideRevision?: number
+): Promise<void> {
   const draft = read(ruleDraftAtom)
-  let payload: Extract<PendingConfirmation, { kind: 'empty_rule' }>['rulePayload']
+  let payload: PendingEmptyRuleConfirmation['rulePayload']
   let expectedRevision: number
 
   if (confirmation?.payload) {
@@ -1194,7 +1311,7 @@ async function submitRuleDraft(confirmation?: {
       }
     }
 
-    expectedRevision = draft.expectedRevision
+    expectedRevision = overrideRevision ?? draft.expectedRevision
     payload = {
       id: draft.id.trim(),
       name: draft.name.trim(),
@@ -1220,8 +1337,7 @@ async function submitRuleDraft(confirmation?: {
       ...(confirmation ? { emptyConditionConfirmation: { digest: confirmation.digest, revision: confirmation.revision } } : {})
     })
     if (res.status === 'confirmation_required') {
-      set(pendingConfirmationAtom, {
-        kind: 'empty_rule',
+      set(pendingEmptyRuleAtom, {
         expectedRevision: res.revision,
         digest: res.digest,
         message: res.message,
@@ -1229,7 +1345,7 @@ async function submitRuleDraft(confirmation?: {
       })
       return
     }
-    set(pendingConfirmationAtom, null)
+    set(pendingEmptyRuleAtom, null)
     if (res.status === 'saved') {
       set(ruleDraftAtom, null)
       set(noticeAtom, { tone: 'success', title: '规则已保存', message: `规则「${res.rule.name}」已生效。` })
@@ -1237,10 +1353,14 @@ async function submitRuleDraft(confirmation?: {
       return
     }
     if (res.status === 'conflict') {
+      const currentDraft = read(ruleDraftAtom)
+      if (currentDraft) {
+        set(ruleDraftAtom, { ...currentDraft, conflictRevision: res.currentRevision })
+      }
       set(noticeAtom, {
         tone: 'warning',
         title: `配置版本冲突（当前 v${res.currentRevision}）`,
-        message: '已保留你的规则草稿，请重新核对后再提交。'
+        message: '已保留你的规则草稿。可点击「采用最新版本并重试提交」继续。'
       })
       return
     }
@@ -1253,34 +1373,34 @@ async function submitRuleDraft(confirmation?: {
     set(noticeAtom, {
       tone: 'danger',
       title: '保存规则失败',
-      message: err instanceof Error ? err.message : String(err)
+      message: errorMessageOf(err)
     })
   } finally {
     set(busyActionAtom, null)
   }
 }
 
-async function moveRuleOrder(ruleId: string, direction: -1 | 1): Promise<void> {
+async function moveRuleOrder(ruleId: string, direction: 'up' | 'down'): Promise<void> {
   const page = read(rulePageAtom)
   if (!page) return
-  const idx = page.items.findIndex((r) => r.id === ruleId)
-  const swapIdx = idx + direction
-  if (idx < 0 || swapIdx < 0 || swapIdx >= page.items.length) return
-  const ordered = page.items.map((r) => r.id)
-  const tmp = ordered[idx]
-  ordered[idx] = ordered[swapIdx]
-  ordered[swapIdx] = tmp
   set(busyActionAtom, 'reorder-rules')
   try {
-    const res = await plugin.request('router.reorderRules', {
+    const res = await plugin.request('router.moveRule', {
       expectedRevision: page.configRevision,
-      orderedRuleIds: ordered
+      ruleId,
+      direction
     })
     if (res.status === 'ok') {
       await refreshRules(false)
     } else {
       set(noticeAtom, { tone: 'warning', title: '调整顺序失败', message: res.message })
     }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '调整顺序失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
@@ -1300,14 +1420,21 @@ async function deleteRule(ruleId: string): Promise<void> {
     } else {
       set(noticeAtom, { tone: 'warning', title: '删除规则失败', message: res.message })
     }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '删除规则失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
 }
 
-async function saveArchiveProfileDraft(): Promise<void> {
+async function saveArchiveProfileDraft(overrideRevision?: number): Promise<void> {
   const draft = read(archiveDraftAtom)
   if (!draft) return
+  const expectedRevision = overrideRevision ?? draft.expectedRevision
   const maxMiB = Number(draft.maxMessageMiB.trim())
   if (!draft.name.trim() || !draft.rootDirectory.trim()) {
     set(noticeAtom, { tone: 'danger', title: '校验未通过', message: '请填写归档策略名称与本地根目录绝对路径。' })
@@ -1320,7 +1447,7 @@ async function saveArchiveProfileDraft(): Promise<void> {
   set(busyActionAtom, 'save-archive')
   try {
     const res = await plugin.request('router.saveArchiveProfile', {
-      expectedRevision: draft.expectedRevision,
+      expectedRevision,
       profile: {
         id: draft.id.trim(),
         name: draft.name.trim(),
@@ -1335,9 +1462,56 @@ async function saveArchiveProfileDraft(): Promise<void> {
       set(archiveDraftAtom, null)
       set(noticeAtom, { tone: 'success', title: '归档策略已保存', message: '可在路由规则中选择该策略。' })
       await refreshArchiveProfiles()
-    } else {
-      set(noticeAtom, { tone: 'warning', title: '保存归档策略失败', message: res.message })
+      return
     }
+    if (res.status === 'conflict') {
+      set(archiveDraftAtom, { ...draft, conflictRevision: res.currentRevision })
+      set(noticeAtom, {
+        tone: 'warning',
+        title: `配置版本冲突（当前 v${res.currentRevision}）`,
+        message: '已保留你的归档策略草稿，可点击「采用最新版本并重试提交」继续。'
+      })
+      return
+    }
+    set(noticeAtom, { tone: 'warning', title: '保存归档策略失败', message: res.message })
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '保存归档策略失败',
+      message: errorMessageOf(err)
+    })
+  } finally {
+    set(busyActionAtom, null)
+  }
+}
+
+async function confirmDeleteArchiveProfile(): Promise<void> {
+  const pending = read(pendingDeleteArchiveAtom)
+  if (!pending) return
+  const revision = read(archiveProfilesRevisionAtom)
+  set(busyActionAtom, 'delete-archive')
+  try {
+    const res = await plugin.request('router.deleteArchiveProfile', {
+      profileId: pending.profileId,
+      expectedRevision: revision
+    })
+    set(pendingDeleteArchiveAtom, null)
+    if (res.status === 'ok') {
+      set(noticeAtom, { tone: 'success', title: '归档策略已删除', message: '历史本地归档包不受影响。' })
+      await refreshArchiveProfiles()
+    } else {
+      set(noticeAtom, {
+        tone: res.status === 'in_use' ? 'warning' : 'danger',
+        title: res.status === 'in_use' ? '归档策略正在使用中' : '删除归档策略失败',
+        message: res.message
+      })
+    }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '删除归档策略失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
@@ -1356,7 +1530,7 @@ async function openRecordDetail(recordId: string): Promise<void> {
       set(noticeAtom, {
         tone: 'danger',
         title: '读取记录详情失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     }
   }
@@ -1379,25 +1553,34 @@ async function copyRecordArchivePath(recordId: string): Promise<void> {
     } else {
       set(noticeAtom, { tone: 'danger', title: '复制失败', message: '未找到对应记录或路径。' })
     }
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '复制归档路径失败',
+      message: errorMessageOf(err)
+    })
   } finally {
     set(busyActionAtom, null)
   }
 }
 
 async function triggerRedispatch(recordId: string, confirmUncertain = false): Promise<void> {
-  if (read(redispatchingIdAtom) === recordId) return
-  set(redispatchingIdAtom, recordId)
+  const activeMap = read(redispatchingIdsAtom)
+  if (activeMap[recordId]) return
+  set(redispatchingIdsAtom, { ...activeMap, [recordId]: true })
   try {
     const res = await plugin.request('router.redispatch', { recordId, confirmUncertain })
     if (res.status === 'rejected') {
       if (res.reason === 'confirmation_required') {
-        set(pendingConfirmationAtom, { kind: 'uncertain_redispatch', recordId })
+        set(pendingUncertainRedispatchAtom, { recordId })
       } else {
         set(noticeAtom, { tone: 'warning', title: '未执行重新唤起', message: res.message })
       }
       return
     }
-    set(pendingConfirmationAtom, null)
+    if (read(pendingUncertainRedispatchAtom)?.recordId === recordId) {
+      set(pendingUncertainRedispatchAtom, null)
+    }
     set(noticeAtom, {
       tone: res.status === 'accepted' ? 'success' : res.status === 'uncertain' ? 'warning' : 'danger',
       title: `重新唤起结果：${dispatchStatusBadge(res.status).label}`,
@@ -1405,15 +1588,25 @@ async function triggerRedispatch(recordId: string, confirmUncertain = false): Pr
     })
     await refreshRecords(false)
     await openRecordDetail(res.recordId)
+  } catch (err) {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: '重新唤起失败',
+      message: errorMessageOf(err)
+    })
   } finally {
-    set(redispatchingIdAtom, null)
+    const nextMap = { ...read(redispatchingIdsAtom) }
+    delete nextMap[recordId]
+    set(redispatchingIdsAtom, nextMap)
   }
 }
 
 export function setup(ctx: PanelContext): void {
   snapshotEventVersion = 0
   accountListReqSeq = 0
+  accountEditReqSeq = 0
   ruleListReqSeq = 0
+  archiveListReqSeq = 0
   recordListReqSeq = 0
   recordDetailReqSeq = 0
   botListReqSeq = 0
@@ -1425,7 +1618,7 @@ export function setup(ctx: PanelContext): void {
       snapshotEventVersion += 1
       set(snapshotAtom, next)
       if (next.activeJobs.length > 0) {
-        set(jobsAtom, next.activeJobs)
+        set(jobsAtom, mergeJobsList(read(jobsAtom), next.activeJobs))
       }
     }),
     plugin.on('router.jobChanged', (job) => {
@@ -1444,14 +1637,14 @@ export function setup(ctx: PanelContext): void {
     .then((next) => {
       if (initialVer === snapshotEventVersion) {
         set(snapshotAtom, next)
-        set(jobsAtom, next.activeJobs)
+        set(jobsAtom, mergeJobsList(read(jobsAtom), next.activeJobs))
       }
     })
     .catch((err) => {
       set(noticeAtom, {
         tone: 'danger',
         title: '读取插件状态失败',
-        message: err instanceof Error ? err.message : String(err)
+        message: errorMessageOf(err)
       })
     })
   void refreshAccounts(false)
@@ -1537,10 +1730,12 @@ function renderOverviewTab() {
                         disabled={!acc.enabled}
                         onPress={() => {
                           const existing = read(accountPageAtom)?.items.find((i) => i.id === acc.accountId)
+                          const preferredFolder =
+                            existing?.folders.find((f) => f.enabled)?.id ?? existing?.folders[0]?.id ?? ''
                           set(backfillDraftAtom, {
                             ...read(backfillDraftAtom),
                             accountId: acc.accountId,
-                            folderId: existing?.folders[0]?.id ?? ''
+                            folderId: preferredFolder
                           })
                           set(selectedTabAtom, 'accounts')
                         }}
@@ -1698,8 +1893,7 @@ function renderAccountsTab() {
                       icon="delete"
                       tone="danger"
                       onPress={() =>
-                        set(pendingConfirmationAtom, {
-                          kind: 'delete_account',
+                        set(pendingDeleteAccountAtom, {
                           accountId: acc.id,
                           label: acc.label,
                           removeLinkedRules: true
@@ -1729,6 +1923,11 @@ function renderAccountsTab() {
           description={`基于配置版本 v${draft.expectedRevision}，后台推送不会覆盖当前草稿。`}
         >
           <Stack gap="sm">
+            {draft.conflictRevision !== null ? (
+              <Callout tone="warning" title={`存在更新配置版本 v${draft.conflictRevision}`}>
+                当前草稿已完整保留。确认无误后点击下方按钮采用最新版本并重试提交。
+              </Callout>
+            ) : null}
             <Input
               label="账号名称"
               value={draft.label}
@@ -1940,10 +2139,24 @@ function renderAccountsTab() {
                 tone="accent"
                 icon="check"
                 disabled={busy === 'save-account'}
-                onPress={saveAccountDraft}
+                onPress={() => saveAccountDraft()}
               >
                 保存账号
               </Button>
+              {draft.conflictRevision !== null ? (
+                <Button
+                  tone="warning"
+                  variant="outline"
+                  disabled={busy === 'save-account'}
+                  onPress={() => {
+                    const nextRev = draft.conflictRevision as number
+                    set(accountDraftAtom, { ...draft, expectedRevision: nextRev, conflictRevision: null })
+                    void saveAccountDraft(nextRev)
+                  }}
+                >
+                  {`采用最新版本 v${draft.conflictRevision} 并重试提交`}
+                </Button>
+              ) : null}
               {!draft.isNew ? (
                 <Button
                   variant="outline"
@@ -1957,6 +2170,7 @@ function renderAccountsTab() {
               <Button
                 variant="ghost"
                 onPress={() => {
+                  accountEditReqSeq += 1
                   clearAccountSecrets()
                   set(accountDraftAtom, null)
                 }}
@@ -2082,10 +2296,11 @@ function renderRulesTab() {
   const page = read(rulePageAtom)
   const draft = read(ruleDraftAtom)
   const profiles = read(archiveProfilesAtom)
+  const archiveProfilesRev = read(archiveProfilesRevisionAtom)
   const archiveDraft = read(archiveDraftAtom)
   const bots = read(botOptionsAtom)
   const chats = read(chatOptionsAtom)
-  const pending = read(pendingConfirmationAtom)
+  const pendingEmpty = read(pendingEmptyRuleAtom)
   const busy = read(busyActionAtom)
 
   const profileOptions = profiles.map((p) => ({ value: p.id, label: p.name }))
@@ -2093,18 +2308,18 @@ function renderRulesTab() {
     value: a.id,
     label: a.label
   }))
-  const isBlockedByEmptyConfirm = pending?.kind === 'empty_rule'
+  const isBlockedByEmptyConfirm = pendingEmpty !== null
 
   return (
     <Stack gap="md">
-      {isBlockedByEmptyConfirm ? (
+      {pendingEmpty ? (
         <Card title="确认保存全部邮件规则">
           <Stack gap="sm">
             <Callout tone="warning" title="空条件规则风险提醒">
-              {pending.message}
+              {pendingEmpty.message}
             </Callout>
             <Row gap="xs" wrap>
-              <Button variant="outline" onPress={() => set(pendingConfirmationAtom, null)}>
+              <Button variant="outline" onPress={() => set(pendingEmptyRuleAtom, null)}>
                 返回修改
               </Button>
               <Button
@@ -2112,9 +2327,9 @@ function renderRulesTab() {
                 disabled={busy === 'save-rule'}
                 onPress={() =>
                   submitRuleDraft({
-                    digest: pending.digest,
-                    revision: pending.expectedRevision,
-                    payload: pending.rulePayload
+                    digest: pendingEmpty.digest,
+                    revision: pendingEmpty.expectedRevision,
+                    payload: pendingEmpty.rulePayload
                   })
                 }
               >
@@ -2140,7 +2355,13 @@ function renderRulesTab() {
             >
               新建规则
             </Button>
-            <Button size="sm" variant="ghost" icon="refresh" onPress={() => refreshRules(false)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="refresh"
+              disabled={isBlockedByEmptyConfirm}
+              onPress={() => refreshRules(false)}
+            >
               刷新规则
             </Button>
           </Row>
@@ -2160,22 +2381,27 @@ function renderRulesTab() {
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={index === 0 || busy === 'reorder-rules'}
-                      onPress={() => moveRuleOrder(rule.id, -1)}
+                      disabled={isBlockedByEmptyConfirm || index === 0 || busy === 'reorder-rules'}
+                      onPress={() => moveRuleOrder(rule.id, 'up')}
                     >
                       上移
                     </Button>
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={index === page.items.length - 1 || busy === 'reorder-rules'}
-                      onPress={() => moveRuleOrder(rule.id, 1)}
+                      disabled={
+                        isBlockedByEmptyConfirm ||
+                        (index === page.items.length - 1 && !page.nextCursor) ||
+                        busy === 'reorder-rules'
+                      }
+                      onPress={() => moveRuleOrder(rule.id, 'down')}
                     >
                       下移
                     </Button>
                     <Button
                       size="xs"
                       icon="edit"
+                      disabled={isBlockedByEmptyConfirm}
                       onPress={() => set(ruleDraftAtom, draftFromRule(rule, page.configRevision))}
                     >
                       编辑
@@ -2185,6 +2411,7 @@ function renderRulesTab() {
                       variant="ghost"
                       tone="danger"
                       icon="delete"
+                      disabled={isBlockedByEmptyConfirm}
                       onPress={() => deleteRule(rule.id)}
                     >
                       删除
@@ -2193,7 +2420,12 @@ function renderRulesTab() {
                 </Card>
               ))}
               {page.nextCursor ? (
-                <Button size="xs" variant="outline" onPress={() => refreshRules(true)}>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isBlockedByEmptyConfirm}
+                  onPress={() => refreshRules(true)}
+                >
                   加载更多规则
                 </Button>
               ) : null}
@@ -2210,19 +2442,27 @@ function renderRulesTab() {
           description="黑名单优先排除，非空白名单为前置约束，AND/OR 仅组合普通筛选条件。"
         >
           <Stack gap="sm">
+            {draft.conflictRevision !== null ? (
+              <Callout tone="warning" title={`存在更新配置版本 v${draft.conflictRevision}`}>
+                已保留当前规则草稿。确认后可采用最新版本重试提交（空条件规则会重新触发确认）。
+              </Callout>
+            ) : null}
             <Input
               label="规则名称"
+              disabled={isBlockedByEmptyConfirm}
               value={draft.name}
               onChange={(v) => set(ruleDraftAtom, { ...draft, name: v })}
             />
             <Row gap="sm" align="end">
               <Switch
                 label="启用规则"
+                disabled={isBlockedByEmptyConfirm}
                 checked={draft.enabled}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, enabled: v })}
               />
               <Input
                 label="优先级（数值越小越高）"
+                disabled={isBlockedByEmptyConfirm}
                 value={draft.priority}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, priority: v })}
               />
@@ -2230,6 +2470,7 @@ function renderRulesTab() {
             {accountOptions.length > 0 ? (
               <Select
                 label="所属账号"
+                disabled={isBlockedByEmptyConfirm}
                 value={draft.accountId}
                 options={accountOptions}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, accountId: v })}
@@ -2237,29 +2478,34 @@ function renderRulesTab() {
             ) : (
               <Input
                 label="所属账号 ID"
+                disabled={isBlockedByEmptyConfirm}
                 value={draft.accountId}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, accountId: v })}
               />
             )}
             <Input
               label="限定文件夹 ID（逗号分隔，留空表示全部已启用文件夹）"
+              disabled={isBlockedByEmptyConfirm}
               value={draft.folderIdsText}
               onChange={(v) => set(ruleDraftAtom, { ...draft, folderIdsText: v })}
             />
             <Textarea
               label="发件人白名单（每行或逗号分隔，可选）"
+              disabled={isBlockedByEmptyConfirm}
               rows={2}
               value={draft.allowedSendersText}
               onChange={(v) => set(ruleDraftAtom, { ...draft, allowedSendersText: v })}
             />
             <Textarea
               label="发件人黑名单（优先排除，每行或逗号分隔，可选）"
+              disabled={isBlockedByEmptyConfirm}
               rows={2}
               value={draft.blockedSendersText}
               onChange={(v) => set(ruleDraftAtom, { ...draft, blockedSendersText: v })}
             />
             <RadioGroup
               label="条件组合方式"
+              disabled={isBlockedByEmptyConfirm}
               value={draft.matchMode}
               options={[
                 { value: 'all', label: '满足全部条件（all）' },
@@ -2277,6 +2523,7 @@ function renderRulesTab() {
                   size="xs"
                   variant="outline"
                   icon="add"
+                  disabled={isBlockedByEmptyConfirm}
                   onPress={() =>
                     set(ruleDraftAtom, {
                       ...draft,
@@ -2296,6 +2543,7 @@ function renderRulesTab() {
                     <Row gap="xs" align="end">
                       <Select
                         label={`条件 ${idx + 1} 类型`}
+                        disabled={isBlockedByEmptyConfirm}
                         value={cond.kind}
                         options={CONDITION_KIND_OPTIONS}
                         onChange={(v) => {
@@ -2309,6 +2557,7 @@ function renderRulesTab() {
                         size="xs"
                         variant="ghost"
                         icon="delete"
+                        disabled={isBlockedByEmptyConfirm}
                         onPress={() =>
                           set(ruleDraftAtom, {
                             ...draft,
@@ -2322,6 +2571,7 @@ function renderRulesTab() {
                     {cond.kind === 'hasAttachment' ? (
                       <Switch
                         label="必须包含普通附件"
+                        disabled={isBlockedByEmptyConfirm}
                         checked={cond.boolValue}
                         onChange={(v) => {
                           const next = draft.conditions.map((c, i) =>
@@ -2333,6 +2583,7 @@ function renderRulesTab() {
                     ) : (
                       <Input
                         label="匹配内容"
+                        disabled={isBlockedByEmptyConfirm}
                         value={cond.value}
                         placeholder={cond.kind === 'attachmentExtension' ? 'pdf, zip' : '输入关键词或安全正则'}
                         onChange={(v) => {
@@ -2351,6 +2602,7 @@ function renderRulesTab() {
             {profileOptions.length > 0 ? (
               <Select
                 label="归档策略"
+                disabled={isBlockedByEmptyConfirm}
                 value={draft.archiveProfileId}
                 options={profileOptions}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, archiveProfileId: v })}
@@ -2358,6 +2610,7 @@ function renderRulesTab() {
             ) : (
               <Input
                 label="归档策略 ID"
+                disabled={isBlockedByEmptyConfirm}
                 value={draft.archiveProfileId}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, archiveProfileId: v })}
               />
@@ -2366,6 +2619,7 @@ function renderRulesTab() {
             <Separator />
             <RadioGroup
               label="派发目标"
+              disabled={isBlockedByEmptyConfirm}
               value={draft.targetKind}
               options={[
                 { value: 'local', label: '仅本地归档' },
@@ -2383,6 +2637,7 @@ function renderRulesTab() {
             {draft.targetKind === 'local' ? (
               <Switch
                 label="归档完成后发送桌面通知"
+                disabled={isBlockedByEmptyConfirm}
                 checked={draft.localNotify}
                 onChange={(v) => set(ruleDraftAtom, { ...draft, localNotify: v })}
               />
@@ -2393,17 +2648,25 @@ function renderRulesTab() {
                 <Row gap="xs" align="end">
                   <Input
                     label="Bot 名称"
+                    disabled={isBlockedByEmptyConfirm}
                     value={draft.botName}
                     placeholder="填写或从下方列表选择"
                     onChange={(v) => set(ruleDraftAtom, { ...draft, botName: v })}
                   />
-                  <Button size="sm" variant="outline" icon="refresh" onPress={refreshBots}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="refresh"
+                    disabled={isBlockedByEmptyConfirm}
+                    onPress={refreshBots}
+                  >
                     刷新 Bot
                   </Button>
                 </Row>
                 {bots.length > 0 ? (
                   <Select
                     label="选择本地 Bot"
+                    disabled={isBlockedByEmptyConfirm}
                     value={draft.botName}
                     options={bots.map((b) => ({
                       value: b.name,
@@ -2414,6 +2677,7 @@ function renderRulesTab() {
                 ) : null}
                 <RadioGroup
                   label="Bot 会话模式"
+                  disabled={isBlockedByEmptyConfirm}
                   value={draft.botChatMode}
                   options={[
                     { value: 'new', label: '新建独立会话' },
@@ -2427,6 +2691,7 @@ function renderRulesTab() {
                     <Row gap="xs" align="end">
                       <Input
                         label="Chat ID"
+                        disabled={isBlockedByEmptyConfirm}
                         value={draft.botChatId}
                         placeholder="填写或刷新选择"
                         onChange={(v) => set(ruleDraftAtom, { ...draft, botChatId: v })}
@@ -2435,6 +2700,7 @@ function renderRulesTab() {
                         size="sm"
                         variant="outline"
                         icon="refresh"
+                        disabled={isBlockedByEmptyConfirm}
                         onPress={() => refreshBotChats(draft.botName)}
                       >
                         刷新会话
@@ -2443,6 +2709,7 @@ function renderRulesTab() {
                     {chats.length > 0 ? (
                       <Select
                         label="选择打开中的会话"
+                        disabled={isBlockedByEmptyConfirm}
                         value={draft.botChatId}
                         options={chats.map((c) => ({ value: c.id, label: c.title || c.id }))}
                         onChange={(v) => set(ruleDraftAtom, { ...draft, botChatId: v })}
@@ -2457,6 +2724,7 @@ function renderRulesTab() {
                   <Textarea
                     label="Bot 提示词模板"
                     labelHidden
+                    disabled={isBlockedByEmptyConfirm}
                     rows={5}
                     value={draft.promptTemplate}
                     onChange={(v) => set(ruleDraftAtom, { ...draft, promptTemplate: v })}
@@ -2469,6 +2737,7 @@ function renderRulesTab() {
               <Stack gap="xs">
                 <Input
                   label="已有 Session ID"
+                  disabled={isBlockedByEmptyConfirm}
                   value={draft.sessionId}
                   placeholder="手填目标 orca_session_id"
                   onChange={(v) => set(ruleDraftAtom, { ...draft, sessionId: v })}
@@ -2480,6 +2749,7 @@ function renderRulesTab() {
                   <Textarea
                     label="Session 提示词模板"
                     labelHidden
+                    disabled={isBlockedByEmptyConfirm}
                     rows={5}
                     value={draft.promptTemplate}
                     onChange={(v) => set(ruleDraftAtom, { ...draft, promptTemplate: v })}
@@ -2490,6 +2760,7 @@ function renderRulesTab() {
 
             <Switch
               label="处理成功后标记为已读（默认关闭；截断归档始终保持未读）"
+              disabled={isBlockedByEmptyConfirm}
               checked={draft.markAsRead}
               onChange={(v) => set(ruleDraftAtom, { ...draft, markAsRead: v })}
             />
@@ -2503,12 +2774,24 @@ function renderRulesTab() {
               >
                 保存规则
               </Button>
+              {draft.conflictRevision !== null ? (
+                <Button
+                  tone="warning"
+                  variant="outline"
+                  disabled={isBlockedByEmptyConfirm || busy === 'save-rule'}
+                  onPress={() => {
+                    const nextRev = draft.conflictRevision as number
+                    set(ruleDraftAtom, { ...draft, expectedRevision: nextRev, conflictRevision: null })
+                    void submitRuleDraft(undefined, nextRev)
+                  }}
+                >
+                  {`采用最新版本 v${draft.conflictRevision} 并重试提交`}
+                </Button>
+              ) : null}
               <Button
                 variant="ghost"
-                onPress={() => {
-                  set(pendingConfirmationAtom, null)
-                  set(ruleDraftAtom, null)
-                }}
+                disabled={isBlockedByEmptyConfirm}
+                onPress={() => set(ruleDraftAtom, null)}
               >
                 取消
               </Button>
@@ -2523,7 +2806,7 @@ function renderRulesTab() {
             size="xs"
             variant="outline"
             icon="add"
-            onPress={() => set(archiveDraftAtom, newArchiveDraft(page?.configRevision ?? 0))}
+            onPress={() => set(archiveDraftAtom, newArchiveDraft(archiveProfilesRev))}
           >
             新建归档策略
           </Button>
@@ -2533,9 +2816,18 @@ function renderRulesTab() {
                 <Button
                   size="xs"
                   icon="edit"
-                  onPress={() => set(archiveDraftAtom, draftFromArchiveProfile(p, page?.configRevision ?? 0))}
+                  onPress={() => set(archiveDraftAtom, draftFromArchiveProfile(p, archiveProfilesRev))}
                 >
                   编辑
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  tone="danger"
+                  icon="delete"
+                  onPress={() => set(pendingDeleteArchiveAtom, { profileId: p.id, name: p.name })}
+                >
+                  删除
                 </Button>
               </Row>
             </Card>
@@ -2543,6 +2835,11 @@ function renderRulesTab() {
           {archiveDraft ? (
             <Card title={archiveDraft.isNew ? '新建归档策略' : `编辑归档策略：${archiveDraft.name}`}>
               <Stack gap="xs">
+                {archiveDraft.conflictRevision !== null ? (
+                  <Callout tone="warning" title={`存在更新配置版本 v${archiveDraft.conflictRevision}`}>
+                    已保留归档策略草稿，可点击「采用最新版本并重试提交」继续。
+                  </Callout>
+                ) : null}
                 <Input
                   label="策略名称"
                   value={archiveDraft.name}
@@ -2573,10 +2870,28 @@ function renderRulesTab() {
                   checked={archiveDraft.saveInlineParts}
                   onChange={(v) => set(archiveDraftAtom, { ...archiveDraft, saveInlineParts: v })}
                 />
-                <Row gap="xs">
-                  <Button tone="accent" size="sm" onPress={saveArchiveProfileDraft}>
+                <Row gap="xs" wrap>
+                  <Button tone="accent" size="sm" onPress={() => saveArchiveProfileDraft()}>
                     保存归档策略
                   </Button>
+                  {archiveDraft.conflictRevision !== null ? (
+                    <Button
+                      tone="warning"
+                      variant="outline"
+                      size="sm"
+                      onPress={() => {
+                        const nextRev = archiveDraft.conflictRevision as number
+                        set(archiveDraftAtom, {
+                          ...archiveDraft,
+                          expectedRevision: nextRev,
+                          conflictRevision: null
+                        })
+                        void saveArchiveProfileDraft(nextRev)
+                      }}
+                    >
+                      {`采用最新版本 v${archiveDraft.conflictRevision} 并重试提交`}
+                    </Button>
+                  ) : null}
                   <Button variant="ghost" size="sm" onPress={() => set(archiveDraftAtom, null)}>
                     取消
                   </Button>
@@ -2594,7 +2909,7 @@ function renderRecordsTab() {
   const page = read(recordPageAtom)
   const detail = read(selectedRecordDetailAtom)
   const fallbackPath = read(clipboardFallbackPathAtom)
-  const redispatchingId = read(redispatchingIdAtom)
+  const redispatchingIds = read(redispatchingIdsAtom)
   const busy = read(busyActionAtom)
 
   return (
@@ -2743,10 +3058,10 @@ function renderRecordsTab() {
                 size="sm"
                 tone={detail.isUncertain ? 'warning' : 'accent'}
                 icon="play"
-                disabled={!detail.canRedispatch || redispatchingId === detail.id}
+                disabled={!detail.canRedispatch || Boolean(redispatchingIds[detail.id])}
                 onPress={() => triggerRedispatch(detail.id, false)}
               >
-                {redispatchingId === detail.id ? '唤起中...' : '重新唤起'}
+                {redispatchingIds[detail.id] ? '唤起中...' : '重新唤起'}
               </Button>
             </Row>
           </Stack>
@@ -2760,7 +3075,9 @@ export default function Panel() {
   const snapshot = read(snapshotAtom)
   const tab = read(selectedTabAtom)
   const notice = read(noticeAtom)
-  const pending = read(pendingConfirmationAtom)
+  const pendingDeleteAccount = read(pendingDeleteAccountAtom)
+  const pendingDeleteArchive = read(pendingDeleteArchiveAtom)
+  const pendingUncertain = read(pendingUncertainRedispatchAtom)
   const busy = read(busyActionAtom)
   const badge = protectionBadge(snapshot?.secretProtection ?? null)
 
@@ -2801,21 +3118,21 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {pending?.kind === 'delete_account' ? (
+      {pendingDeleteAccount ? (
         <Card title="确认删除邮箱账号">
           <Stack gap="sm">
-            <Callout tone="warning" title={`即将删除账号「${pending.label}」`}>
+            <Callout tone="warning" title={`即将删除账号「${pendingDeleteAccount.label}」`}>
               历史本地归档与派发记录会保留；关联路由规则将同步清理。
             </Callout>
             <Checkbox
               label="同时删除关联的路由规则"
-              checked={pending.removeLinkedRules}
+              checked={pendingDeleteAccount.removeLinkedRules}
               onChange={(v) =>
-                set(pendingConfirmationAtom, { ...pending, removeLinkedRules: v })
+                set(pendingDeleteAccountAtom, { ...pendingDeleteAccount, removeLinkedRules: v })
               }
             />
             <Row gap="xs">
-              <Button variant="outline" onPress={() => set(pendingConfirmationAtom, null)}>
+              <Button variant="outline" onPress={() => set(pendingDeleteAccountAtom, null)}>
                 取消
               </Button>
               <Button tone="danger" onPress={confirmDeleteAccount}>
@@ -2826,19 +3143,37 @@ export default function Panel() {
         </Card>
       ) : null}
 
-      {pending?.kind === 'uncertain_redispatch' ? (
+      {pendingDeleteArchive ? (
+        <Card title="确认删除归档策略">
+          <Stack gap="sm">
+            <Callout tone="warning" title={`即将删除归档策略「${pendingDeleteArchive.name}」`}>
+              若仍有规则引用该策略将被拒绝；历史本地归档包不受影响。
+            </Callout>
+            <Row gap="xs">
+              <Button variant="outline" onPress={() => set(pendingDeleteArchiveAtom, null)}>
+                取消
+              </Button>
+              <Button tone="danger" onPress={confirmDeleteArchiveProfile}>
+                确认删除归档策略
+              </Button>
+            </Row>
+          </Stack>
+        </Card>
+      ) : null}
+
+      {pendingUncertain ? (
         <Card title="确认重复唤起风险">
           <Stack gap="sm">
             <Callout tone="warning" title="先前投递结果不确定">
               该记录先前状态为 uncertain，再次唤起可能导致下游重复收到消息。是否继续？
             </Callout>
             <Row gap="xs">
-              <Button variant="outline" onPress={() => set(pendingConfirmationAtom, null)}>
+              <Button variant="outline" onPress={() => set(pendingUncertainRedispatchAtom, null)}>
                 取消
               </Button>
               <Button
                 tone="warning"
-                onPress={() => triggerRedispatch(pending.recordId, true)}
+                onPress={() => triggerRedispatch(pendingUncertain.recordId, true)}
               >
                 确认重新唤起
               </Button>

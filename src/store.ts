@@ -168,6 +168,9 @@ export function computeRuleConfirmationDigest(
   const canonical = JSON.stringify({
     revision,
     id: rule.id,
+    name: rule.name,
+    enabled: rule.enabled,
+    priority: rule.priority,
     accountId: rule.accountId,
     folderIds: [...rule.folderIds].sort(),
     allowedSenders: rule.allowedSenders.map((s) => s.trim().toLowerCase()),
@@ -816,6 +819,52 @@ export class RouterStore {
         reordered.push(rule)
       }
       return this.commitConfigUnsafe({ ...current, rules: reordered }, input.expectedRevision)
+    })
+  }
+
+  /**
+   * Moves one rule up or down in the global effective priority ordering (ascending priority,
+   * then array order). Swaps priorities when neighbors differ so the move takes effect immediately
+   * even across paginated views (>25 rules).
+   */
+  async moveRule(input: {
+    expectedRevision: number
+    ruleId: string
+    direction: 'up' | 'down'
+  }): Promise<RouterConfig> {
+    return this.withConfigLock(async () => {
+      const current = await this.loadConfigUnsafe()
+      if (current.revision !== input.expectedRevision) {
+        throw new StoreError(
+          'revision_conflict',
+          `Config revision mismatch: expected ${input.expectedRevision}, current ${current.revision}`
+        )
+      }
+      const indexed = current.rules.map((rule, originalIndex) => ({ rule, originalIndex }))
+      indexed.sort((a, b) => a.rule.priority - b.rule.priority || a.originalIndex - b.originalIndex)
+      const pos = indexed.findIndex((item) => item.rule.id === input.ruleId)
+      if (pos < 0) {
+        throw new StoreError('not_found', `Rule "${input.ruleId}" not found`)
+      }
+      const targetPos = input.direction === 'up' ? pos - 1 : pos + 1
+      if (targetPos < 0 || targetPos >= indexed.length) {
+        return this.commitConfigUnsafe({ ...current, rules: indexed.map((i) => i.rule) }, input.expectedRevision)
+      }
+      const currentItem = indexed[pos]
+      const neighborItem = indexed[targetPos]
+      const currentPriority = currentItem.rule.priority
+      const neighborPriority = neighborItem.rule.priority
+
+      const swappedRules = indexed.map((item, idx) => {
+        if (idx === pos) {
+          return { ...neighborItem.rule, priority: currentPriority }
+        }
+        if (idx === targetPos) {
+          return { ...currentItem.rule, priority: neighborPriority }
+        }
+        return item.rule
+      })
+      return this.commitConfigUnsafe({ ...current, rules: swappedRules }, input.expectedRevision)
     })
   }
 

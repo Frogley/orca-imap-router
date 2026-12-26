@@ -546,6 +546,7 @@ export type AccountPageDto = {
   nextCursor: string | null
   configRevision: number
   truncatedByBudget?: boolean
+  skippedOversized?: number
 }
 
 export type RuleDto = {
@@ -570,6 +571,7 @@ export type RulePageDto = {
   nextCursor: string | null
   configRevision: number
   truncatedByBudget?: boolean
+  skippedOversized?: number
 }
 
 export type ArchiveProfileDto = {
@@ -612,6 +614,7 @@ export type RecordPageDto = {
   total: number
   nextCursor: string | null
   truncatedByBudget?: boolean
+  skippedOversized?: number
 }
 
 export type RecordDetailDto = RecordSummaryDto & {
@@ -625,6 +628,7 @@ export type RecordDetailDto = RecordSummaryDto & {
   canRedispatch: boolean
   isUncertain: boolean
   targetSnapshot: Phase2DispatchTarget | null
+  truncatedByBudget?: boolean
 }
 
 export type JobKind = 'check_now' | 'backfill'
@@ -797,6 +801,14 @@ export type RedispatchResult =
     }
   | {
       status: 'rejected'
-      reason: 'not_found' | 'in_flight' | 'archive_missing' | 'profile_missing' | 'invalid_input' | 'confirmation_required'
+      reason:
+        | 'not_found'
+        | 'in_flight'
+        | 'archive_missing'
+        | 'profile_missing'
+        | 'target_missing'
+        | 'storage_corrupt'
+        | 'invalid_input'
+        | 'confirmation_required'
       message: string
     }

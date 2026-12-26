@@ -81,6 +81,21 @@ function walkFiles(dirRel = '') {
   return out
 }
 
+function compareSemver(left, right) {
+  const parse = (raw) => {
+    const m = raw.trim().match(/^(\d+)\.(\d+)\.(\d+)$/)
+    if (!m) return null
+    return [Number(m[1]), Number(m[2]), Number(m[3])]
+  }
+  const a = parse(left)
+  const b = parse(right)
+  if (!a || !b) return -1
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return 0
+}
+
 function checkManifest() {
   const manifestPath = path.join(ROOT, 'orca-plugin.json')
   if (!fs.existsSync(manifestPath)) {
@@ -121,7 +136,7 @@ function checkManifest() {
     }
   }
   const engineSpec = String(manifest.engines?.orca ?? '')
-  if (!engineSpec.startsWith('>=') || engineSpec.slice(2) < MIN_ORCA_ENGINE_VERSION) {
+  if (!engineSpec.startsWith('>=') || compareSemver(engineSpec.slice(2), MIN_ORCA_ENGINE_VERSION) < 0) {
     fail(`Manifest engines.orca must be >=${MIN_ORCA_ENGINE_VERSION}, got "${engineSpec}"`)
   }
   const statusItems = Array.isArray(manifest.contributes?.statusBarItems)
@@ -359,7 +374,10 @@ function checkContent(relPath, content) {
       if (/\bautomation\.(?:create|update|delete|list)\b/.test(content)) {
         fail(`${relPath} must not invoke Phase 3 automation host APIs`)
       }
-      if (relPath === 'src/worker.ts' && /clipboard\.writeText/.test(content)) {
+      if (
+        (relPath === 'src/worker.ts' || relPath === 'src/panel.tsx') &&
+        /clipboard\.writeText/.test(content)
+      ) {
         fail(`${relPath} must not reference non-existent clipboard.writeText host API`)
       }
     }

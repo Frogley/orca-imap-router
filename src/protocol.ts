@@ -145,6 +145,15 @@ declare module 'orca' {
       }
       output: SimpleMutationResult
     }
+    /** Moves a single rule up or down in the global effective priority order across all pages. */
+    'router.moveRule': {
+      input: {
+        expectedRevision: number
+        ruleId: string
+        direction: 'up' | 'down'
+      }
+      output: SimpleMutationResult
+    }
     /** Lists configured archive profiles. */
     'router.listArchiveProfiles': {
       output: ArchiveProfileListDto

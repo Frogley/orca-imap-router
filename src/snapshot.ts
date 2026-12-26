@@ -427,23 +427,55 @@ export function enforceRecordDetailBudget(
     errorSummary: detail.errorSummary ? truncateChars(detail.errorSummary, 160) : null,
     markAsReadErrorSummary: detail.markAsReadErrorSummary
       ? truncateChars(detail.markAsReadErrorSummary, 160)
-      : null
+      : null,
+    receiptId: detail.receiptId ? truncateChars(detail.receiptId, 256) : null,
+    truncatedByBudget: true
   }
   if (serializedUtf8ByteLength(trimmed) <= maxBytes) return trimmed
-  return {
+
+  const compact: RecordDetailDto = {
     ...trimmed,
     targetSnapshot: null,
     targetSummary: truncateChars(trimmed.targetSummary, 48),
     errorSummary: trimmed.errorSummary ? truncateChars(trimmed.errorSummary, 96) : null,
-    markAsReadErrorSummary: null
+    markAsReadErrorSummary: null,
+    receiptId: trimmed.receiptId ? truncateChars(trimmed.receiptId, 128) : null
+  }
+  if (serializedUtf8ByteLength(compact) <= maxBytes) return compact
+
+  // Ultimate safeguard against corrupted/oversized storage fields (e.g. giant archiveDir/receiptId/ids).
+  const hardBounded: RecordDetailDto = {
+    ...compact,
+    id: truncateChars(compact.id, 128),
+    archiveId: truncateChars(compact.archiveId, 128),
+    accountId: compact.accountId ? truncateChars(compact.accountId, 128) : null,
+    folderId: compact.folderId ? truncateChars(compact.folderId, 128) : null,
+    ruleId: truncateChars(compact.ruleId, 128),
+    parentRecordId: compact.parentRecordId ? truncateChars(compact.parentRecordId, 128) : null,
+    errorCode: compact.errorCode ? truncateChars(compact.errorCode, 64) : null,
+    receiptId: null,
+    archiveDir: truncateChars(compact.archiveDir, 256),
+    metaPath: truncateChars(compact.metaPath, 256),
+    targetSummary: truncateChars(compact.targetSummary, 32),
+    errorSummary: null,
+    truncatedByBudget: true
+  }
+  if (serializedUtf8ByteLength(hardBounded) <= maxBytes) return hardBounded
+
+  return {
+    ...hardBounded,
+    archiveDir: '[truncated-by-budget]',
+    metaPath: '[truncated-by-budget]',
+    targetSummary: truncateChars(hardBounded.targetKind, 16),
+    truncatedByBudget: true
   }
 }
 
 export function projectJobSnapshot(job: JobSnapshotDto): JobSnapshotDto {
   return {
-    jobId: job.jobId,
+    jobId: truncateChars(job.jobId, 128),
     kind: job.kind,
-    accountId: job.accountId,
+    accountId: truncateChars(job.accountId, 128),
     status: job.status,
     processedCount: job.processedCount,
     archivedCount: job.archivedCount,
@@ -588,20 +620,27 @@ export function buildAccountPage(input: {
     offset,
     input.accounts.length,
     maxBytes,
-    (items, nextCursor, truncatedByBudget) => ({
+    (items, nextCursor, truncatedByBudget, skippedOversized) => ({
       items,
       total: input.accounts.length,
       nextCursor,
       configRevision: input.configRevision,
-      ...(truncatedByBudget ? { truncatedByBudget: true } : {})
+      ...(truncatedByBudget ? { truncatedByBudget: true } : {}),
+      ...(skippedOversized > 0 ? { skippedOversized } : {})
     }),
     (item) => ({
       ...item,
+      id: truncateChars(item.id, 64),
       label: truncateChars(item.label, 32),
-      folders: item.folders.map((f) => ({ ...f, name: truncateChars(f.name, 32) })),
+      folders: item.folders.slice(0, 8).map((f) => ({
+        id: truncateChars(f.id, 32),
+        name: truncateChars(f.name, 24),
+        enabled: f.enabled
+      })),
       runtime: item.runtime
         ? {
             ...item.runtime,
+            accountId: truncateChars(item.runtime.accountId, 64),
             label: truncateChars(item.runtime.label, 32),
             effectiveModeLabel: truncateChars(item.runtime.effectiveModeLabel, 32),
             errorSummary: item.runtime.errorSummary
@@ -623,23 +662,38 @@ export function buildRulePage(input: {
   const maxBytes = Math.min(input.maxBytes ?? MAX_RULE_PAGE_BYTES, MAX_BROADCAST_BYTES)
   const offset = parseCursorOffset(input.cursor)
   const limit = clampPageLimit(input.limit)
-  const sorted = [...input.rules].sort((a, b) => a.priority - b.priority)
+  const sorted = input.rules
+    .map((rule, idx) => ({ rule, idx }))
+    .sort((a, b) => a.rule.priority - b.rule.priority || a.idx - b.idx)
+    .map((item) => item.rule)
   const slice = sorted.slice(offset, offset + limit).map(projectRuleDto)
   return fitPagedPayload(
     slice,
     offset,
     sorted.length,
     maxBytes,
-    (items, nextCursor, truncatedByBudget) => ({
+    (items, nextCursor, truncatedByBudget, skippedOversized) => ({
       items,
       total: sorted.length,
       nextCursor,
       configRevision: input.configRevision,
-      ...(truncatedByBudget ? { truncatedByBudget: true } : {})
+      ...(truncatedByBudget ? { truncatedByBudget: true } : {}),
+      ...(skippedOversized > 0 ? { skippedOversized } : {})
     }),
     (item) => ({
       ...item,
+      id: truncateChars(item.id, 64),
       name: truncateChars(item.name, 48),
+      folderIds: item.folderIds.slice(0, 8).map((id) => truncateChars(id, 32)),
+      allowedSenders: item.allowedSenders.slice(0, 8).map((s) => truncateChars(s, 64)),
+      blockedSenders: item.blockedSenders.slice(0, 8).map((s) => truncateChars(s, 64)),
+      conditions: item.conditions.slice(0, 4).map((c) =>
+        c.field === 'attachmentExtension'
+          ? { field: c.field, operator: c.operator, values: c.values.slice(0, 8).map((v) => truncateChars(v, 16)) }
+          : c.field === 'hasAttachment'
+            ? c
+            : { ...c, value: truncateChars(c.value, 64) }
+      ),
       target:
         item.target.kind === 'local'
           ? item.target
@@ -681,14 +735,19 @@ export function buildRecordPage(input: {
     input.offset,
     input.total,
     maxBytes,
-    (items, nextCursor, truncatedByBudget) => ({
+    (items, nextCursor, truncatedByBudget, skippedOversized) => ({
       items,
       total: input.total,
       nextCursor,
-      ...(truncatedByBudget ? { truncatedByBudget: true } : {})
+      ...(truncatedByBudget ? { truncatedByBudget: true } : {}),
+      ...(skippedOversized > 0 ? { skippedOversized } : {})
     }),
     (item) => ({
       ...item,
+      id: truncateChars(item.id, 64),
+      archiveId: truncateChars(item.archiveId, 64),
+      ruleId: truncateChars(item.ruleId, 64),
+      accountId: item.accountId ? truncateChars(item.accountId, 64) : null,
       targetSummary: truncateChars(item.targetSummary, 40),
       errorSummary: item.errorSummary ? truncateChars(item.errorSummary, 48) : null,
       markAsReadErrorSummary: item.markAsReadErrorSummary
@@ -703,26 +762,48 @@ function fitPagedPayload<T, P>(
   offset: number,
   total: number,
   maxBytes: number,
-  wrap: (items: T[], nextCursor: string | null, truncatedByBudget: boolean) => P,
+  wrap: (
+    items: T[],
+    nextCursor: string | null,
+    truncatedByBudget: boolean,
+    skippedOversized: number
+  ) => P,
   compact: (item: T) => T
 ): P {
   const defaultNextCursor = offset + initialItems.length < total ? String(offset + initialItems.length) : null
-  const candidate = wrap([...initialItems], defaultNextCursor, false)
+  const candidate = wrap([...initialItems], defaultNextCursor, false, 0)
   if (serializedUtf8ByteLength(candidate) <= maxBytes) return candidate
 
   const compacted = initialItems.map(compact)
-  const compactedPayload = wrap(compacted, defaultNextCursor, true)
+  const compactedPayload = wrap(compacted, defaultNextCursor, true, 0)
   if (serializedUtf8ByteLength(compactedPayload) <= maxBytes) return compactedPayload
 
   const kept = [...compacted]
   while (kept.length > 0) {
     kept.pop()
     const nextCursor = offset + kept.length < total ? String(offset + kept.length) : null
-    const shrunk = wrap(kept, nextCursor, true)
-    if (serializedUtf8ByteLength(shrunk) <= maxBytes) return shrunk
+    const shrunk = wrap(kept, nextCursor, true, 0)
+    if (kept.length > 0 && serializedUtf8ByteLength(shrunk) <= maxBytes) return shrunk
   }
-  const fallbackCursor = offset < total ? String(offset) : null
-  return wrap([], fallbackCursor, true)
+  // Never emit nextCursor === String(offset) when items were present (prevents infinite pagination loops).
+  if (initialItems.length > 0) {
+    const advanceCursor = offset + 1 < total ? String(offset + 1) : null
+    return wrap([], advanceCursor, true, 1)
+  }
+  return wrap([], null, true, 0)
+}
+
+function clampStringsRecursive(value: unknown, maxLen: number): unknown {
+  if (typeof value === 'string') return truncateChars(value, maxLen)
+  if (Array.isArray(value)) return value.map((item) => clampStringsRecursive(item, maxLen))
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = clampStringsRecursive(v, maxLen)
+    }
+    return out
+  }
+  return value
 }
 
 export function enforceBroadcastBudget<T extends object>(
@@ -732,7 +813,67 @@ export function enforceBroadcastBudget<T extends object>(
 ): T {
   if (serializedUtf8ByteLength(payload) <= maxBytes) return payload
   if (serializedUtf8ByteLength(minimalFallback) <= maxBytes) return minimalFallback
-  return minimalFallback
+
+  // Progressively clamp string fields so the returned fallback NEVER exceeds maxBytes.
+  for (const maxLen of [128, 64, 32, 16, 8]) {
+    const clamped = clampStringsRecursive(minimalFallback, maxLen) as T
+    if (serializedUtf8ByteLength(clamped) <= maxBytes) return clamped
+  }
+  return { degraded: true } as T
+}
+
+export function fitBotListBudget(
+  bots: readonly { id: string; name: string; paused: boolean; linked: boolean }[],
+  errorSummary: string | null,
+  maxBytes = MAX_BROADCAST_BYTES
+): {
+  bots: Array<{ id: string; name: string; paused: boolean; linked: boolean }>
+  errorSummary: string | null
+} {
+  const normalized = bots.map((b) => ({
+    id: truncateChars(b.id, 128),
+    name: truncateChars(b.name, 128),
+    paused: Boolean(b.paused),
+    linked: Boolean(b.linked)
+  }))
+  const full = { bots: normalized, errorSummary: errorSummary ? truncateChars(errorSummary, 160) : null }
+  if (serializedUtf8ByteLength(full) <= maxBytes) return full
+
+  const kept = [...normalized]
+  const notice = 'Bot 列表超出大小预算，仅展示部分结果。'
+  while (kept.length > 0) {
+    kept.pop()
+    const candidate = { bots: kept, errorSummary: notice }
+    if (serializedUtf8ByteLength(candidate) <= maxBytes) return candidate
+  }
+  return { bots: [], errorSummary: notice }
+}
+
+export function fitChatListBudget(
+  chats: readonly { id: string; title: string; home: boolean; self: boolean }[],
+  errorSummary: string | null,
+  maxBytes = MAX_BROADCAST_BYTES
+): {
+  chats: Array<{ id: string; title: string; home: boolean; self: boolean }>
+  errorSummary: string | null
+} {
+  const normalized = chats.map((c) => ({
+    id: truncateChars(c.id, 128),
+    title: truncateChars(c.title, 160),
+    home: Boolean(c.home),
+    self: Boolean(c.self)
+  }))
+  const full = { chats: normalized, errorSummary: errorSummary ? truncateChars(errorSummary, 160) : null }
+  if (serializedUtf8ByteLength(full) <= maxBytes) return full
+
+  const kept = [...normalized]
+  const notice = '会话列表超出大小预算，仅展示部分结果。'
+  while (kept.length > 0) {
+    kept.pop()
+    const candidate = { chats: kept, errorSummary: notice }
+    if (serializedUtf8ByteLength(candidate) <= maxBytes) return candidate
+  }
+  return { chats: [], errorSummary: notice }
 }
 
 export function buildStatusBarPayload(snapshot: RouterSnapshot): {

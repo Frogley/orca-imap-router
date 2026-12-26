@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import path from 'node:path'
+import type { Disposable, HostErrorCode, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { ArchiveError } from './archive.ts'
 import { isSafeStorageKeySegment, hasEmptyConditions, validatePhase2RoutingRule } from './contracts.ts'
 import { AccountCoordinator, type CoordinatorAccountStatus } from './coordinator.ts'
 import { runReadOnlyDiagnostic, type DiagnosticImapClientLike } from './diagnostics.ts'
 import { getActiveSendingRecordIds, redispatchArchive, type LocalNotifyFn } from './dispatch.ts'
-import { ImapClient } from './mail/imap.ts'
+import { ImapClient, formatImapDate } from './mail/imap.ts'
 import { DefaultOrcaCliClient, type OrcaCliClient } from './orca-cli.ts'
 import {
   buildAccountPage,
@@ -16,6 +18,8 @@ import {
   buildStatusBarPayload,
   clampPageLimit,
   enforceBroadcastBudget,
+  fitBotListBudget,
+  fitChatListBudget,
   mapDispatchErrorSummary,
   parseCursorOffset,
   projectArchiveProfileDto,
@@ -133,14 +137,50 @@ function defaultClipboardWriter(text: string, signal?: AbortSignal): Promise<boo
   })
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function makeHostError(code: HostErrorCode, message: string): Error & { code: HostErrorCode } {
+  const err = new Error(message) as Error & { code: HostErrorCode }
+  err.code = code
+  return err
+}
+
+function linkAbortSignals(
+  caller: AbortSignal,
+  lifecycle: AbortSignal
+): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (caller.aborted || lifecycle.aborted) {
+    controller.abort()
+    return { signal: controller.signal, dispose: () => {} }
+  }
+  caller.addEventListener('abort', abort, { once: true })
+  lifecycle.addEventListener('abort', abort, { once: true })
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      caller.removeEventListener('abort', abort)
+      lifecycle.removeEventListener('abort', abort)
+    }
+  }
+}
+
+function isPathWithinRoot(rootDir: string, candidatePath: string): boolean {
+  const resolvedRoot = path.resolve(rootDir)
+  const resolvedCandidate = path.resolve(candidatePath)
+  const rel = path.relative(resolvedRoot, resolvedCandidate)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
 function isAccountDiagnosticInput(
-  input: ConnectionTestRequestInput
+  input: unknown
 ): input is AccountDiagnosticInput {
   return (
-    typeof input === 'object' &&
-    input !== null &&
-    'accountId' in input &&
-    typeof (input as { accountId?: unknown }).accountId === 'string' &&
+    isPlainObject(input) &&
+    typeof input.accountId === 'string' &&
     !('host' in input)
   )
 }
@@ -180,10 +220,15 @@ type WorkerState = {
   cli: OrcaCliClient
   coordinator: AccountCoordinator
   snapshotTimer: ReturnType<typeof setTimeout> | null
+  snapshotInFlight: boolean
+  snapshotDirty: boolean
+  snapshotSeq: number
+  lastPostedSnapshotSeq: number
   recordsTimer: ReturnType<typeof setTimeout> | null
   pendingRecordsEvent: RecordsChangedEvent | null
   jobTimers: Map<string, ReturnType<typeof setTimeout>>
   pendingJobs: Map<string, JobSnapshotDto>
+  panelDisposables: Disposable[]
   lastStatusSignature: string
 }
 
@@ -285,13 +330,32 @@ async function updateStatusBar(state: WorkerState, snapshot: RouterSnapshot): Pr
 
 function flushSnapshotBroadcast(state: WorkerState): void {
   if (!isLiveState(state)) return
+  if (state.snapshotInFlight) {
+    state.snapshotDirty = true
+    return
+  }
+  state.snapshotInFlight = true
+  state.snapshotDirty = false
+  state.snapshotSeq += 1
+  const seq = state.snapshotSeq
   void (async () => {
-    const snap = await buildCurrentSnapshot(state)
-    if (!isLiveState(state)) return
-    const bounded = enforceBroadcastBudget(snap, createMinimalSnapshotFallback(state), MAX_BROADCAST_BYTES)
-    state.orca.panels.post('router.snapshotChanged', bounded)
-    await updateStatusBar(state, bounded)
-  })().catch(() => {})
+    try {
+      const snap = await buildCurrentSnapshot(state)
+      if (!isLiveState(state) || seq <= state.lastPostedSnapshotSeq) return
+      const bounded = enforceBroadcastBudget(snap, createMinimalSnapshotFallback(state), MAX_BROADCAST_BYTES)
+      state.lastPostedSnapshotSeq = seq
+      state.orca.panels.post('router.snapshotChanged', bounded)
+      await updateStatusBar(state, bounded)
+    } catch {
+      // ignore transient broadcast errors while shutting down
+    } finally {
+      state.snapshotInFlight = false
+      if (state.snapshotDirty && isLiveState(state)) {
+        state.snapshotDirty = false
+        flushSnapshotBroadcast(state)
+      }
+    }
+  })()
 }
 
 function scheduleSnapshotBroadcast(state: WorkerState, immediate = false): void {
@@ -334,6 +398,25 @@ function scheduleRecordsChanged(state: WorkerState, event: RecordsChangedEvent):
   state.recordsTimer.unref?.()
 }
 
+function findActiveJob(
+  state: WorkerState,
+  kind: JobSnapshotDto['kind'],
+  accountId: string
+): JobSnapshotDto | null {
+  for (const id of state.jobOrder) {
+    const job = state.jobs.get(id)
+    if (
+      job &&
+      job.kind === kind &&
+      job.accountId === accountId &&
+      (job.status === 'queued' || job.status === 'running')
+    ) {
+      return job
+    }
+  }
+  return null
+}
+
 function recordJob(state: WorkerState, job: JobSnapshotDto, immediate = false): void {
   const projected = projectJobSnapshot(job)
   state.jobs.set(projected.jobId, projected)
@@ -342,14 +425,21 @@ function recordJob(state: WorkerState, job: JobSnapshotDto, immediate = false): 
     state.jobOrder.splice(existingIdx, 1)
   }
   state.jobOrder.unshift(projected.jobId)
-  while (state.jobOrder.length > MAX_JOBS_RETAINED) {
-    const tailId = state.jobOrder[state.jobOrder.length - 1]
-    const tailJob = state.jobs.get(tailId)
-    if (tailJob && (tailJob.status === 'queued' || tailJob.status === 'running')) {
-      break
+  // Evict oldest terminal jobs from the tail while preserving queued/running jobs.
+  for (let i = state.jobOrder.length - 1; i >= 0 && state.jobOrder.length > MAX_JOBS_RETAINED; i -= 1) {
+    const candidateId = state.jobOrder[i]
+    const candidate = state.jobs.get(candidateId)
+    if (candidate && (candidate.status === 'queued' || candidate.status === 'running')) {
+      continue
     }
-    state.jobOrder.pop()
-    state.jobs.delete(tailId)
+    state.jobOrder.splice(i, 1)
+    state.jobs.delete(candidateId)
+    const timer = state.jobTimers.get(candidateId)
+    if (timer) {
+      clearTimeout(timer)
+      state.jobTimers.delete(candidateId)
+    }
+    state.pendingJobs.delete(candidateId)
   }
   if (!isLiveState(state)) return
   state.pendingJobs.set(projected.jobId, projected)
@@ -359,6 +449,8 @@ function recordJob(state: WorkerState, job: JobSnapshotDto, immediate = false): 
     if (!payload || !isLiveState(state)) return
     const fallback: JobSnapshotDto = {
       ...payload,
+      jobId: truncateChars(payload.jobId, 64),
+      accountId: truncateChars(payload.accountId, 64),
       summary: truncateChars(payload.summary, 48),
       errorSummary: payload.errorSummary ? truncateChars(payload.errorSummary, 48) : null
     }
@@ -423,30 +515,61 @@ function statusMapFromCoordinator(state: WorkerState): Map<string, CoordinatorAc
 
 function registerHandlers(state: WorkerState): void {
   const { orca } = state
+  const track = (disposable: Disposable) => {
+    state.panelDisposables.push(disposable)
+  }
 
-  orca.panels.handle('router.getSnapshot', async () => {
+  track(orca.panels.handle('router.getSnapshot', async () => {
     await detectSecretProtection(state)
     const snap = await buildCurrentSnapshot(state)
     await updateStatusBar(state, snap)
     return snap
-  })
+  }))
 
-  orca.panels.handle('router.checkProtection', async () => {
+  track(orca.panels.handle('router.checkProtection', async () => {
     const status = await detectSecretProtection(state)
     scheduleSnapshotBroadcast(state)
     return { status }
-  })
+  }))
 
-  orca.panels.handle('router.testConnection', async (input: ConnectionTestRequestInput, context) => {
+  track(orca.panels.handle('router.testConnection', async (input: ConnectionTestRequestInput, context) => {
+    if (!isPlainObject(input)) {
+      return {
+        ok: false,
+        host: '(invalid-host)',
+        port: 0,
+        tlsMode: 'tls',
+        folder: 'INBOX',
+        latencyMs: 0,
+        exists: null,
+        uidValidity: null,
+        uidNext: null,
+        idleSupported: null,
+        recommendedMode: null,
+        recommendedModeReason: null,
+        idHandshake: { attempted: false, status: 'skipped', detail: null },
+        dateRangeStatus: 'not_requested',
+        dateRangeMatchCount: null,
+        dateRangeError: null,
+        previews: [],
+        errorCode: 'invalid_input',
+        error: '连接参数格式无效。',
+        testedAt: new Date(state.nowFn()).toISOString()
+      }
+    }
+    const { signal: linkedSignal, dispose: unlink } = linkAbortSignals(
+      context.signal,
+      state.activeJobsAbort.signal
+    )
     const controller = new AbortController()
     state.activeDiagnostics.add(controller)
     state.diagnosticSeq += 1
     const seq = state.diagnosticSeq
-    const onCallerAbort = () => controller.abort()
-    if (context.signal.aborted) {
+    const onAbort = () => controller.abort()
+    if (linkedSignal.aborted) {
       controller.abort()
     } else {
-      context.signal.addEventListener('abort', onCallerAbort, { once: true })
+      linkedSignal.addEventListener('abort', onAbort, { once: true })
     }
 
     try {
@@ -571,12 +694,14 @@ function registerHandlers(state: WorkerState): void {
       }
       return result
     } finally {
-      context.signal.removeEventListener('abort', onCallerAbort)
+      linkedSignal.removeEventListener('abort', onAbort)
+      unlink()
       state.activeDiagnostics.delete(controller)
     }
-  })
+  }))
 
-  orca.panels.handle('router.listAccounts', async (input) => {
+  track(orca.panels.handle('router.listAccounts', async (input) => {
+    const safeInput = isPlainObject(input) ? input : {}
     const cfg = await loadConfigSafe(state)
     if (!cfg) {
       return {
@@ -590,22 +715,29 @@ function registerHandlers(state: WorkerState): void {
       accounts: cfg.accounts,
       statuses: statusMapFromCoordinator(state),
       configRevision: cfg.revision,
-      cursor: input?.cursor,
-      limit: input?.limit
+      cursor: typeof safeInput.cursor === 'string' ? safeInput.cursor : undefined,
+      limit: typeof safeInput.limit === 'number' ? safeInput.limit : undefined
     })
-  })
+  }))
 
-  orca.panels.handle('router.getAccount', async (input) => {
-    if (!input || typeof input.accountId !== 'string' || !isSafeStorageKeySegment(input.accountId)) {
+  track(orca.panels.handle('router.getAccount', async (input) => {
+    if (!isPlainObject(input) || typeof input.accountId !== 'string' || !isSafeStorageKeySegment(input.accountId)) {
       return { account: null, configRevision: await resolveCurrentRevision(state) }
     }
     const cfg = await loadConfigSafe(state)
     if (!cfg) return { account: null, configRevision: 0 }
     const dto = await state.store.getAccountEditDto(input.accountId)
     return { account: dto, configRevision: cfg.revision }
-  })
+  }))
 
-  orca.panels.handle('router.saveAccount', async (input): Promise<SaveAccountResult> => {
+  track(orca.panels.handle('router.saveAccount', async (input): Promise<SaveAccountResult> => {
+    if (!isPlainObject(input) || !isPlainObject(input.account) || typeof input.expectedRevision !== 'number') {
+      return {
+        status: 'validation_failed',
+        message: '账号保存参数格式无效。',
+        errors: ['请提供完整的账号配置与 expectedRevision。']
+      }
+    }
     try {
       const saved = await state.store.saveAccount({
         expectedRevision: input.expectedRevision,
@@ -651,9 +783,17 @@ function registerHandlers(state: WorkerState): void {
         message: '保存账号失败，请检查配置后重试。'
       }
     }
-  })
+  }))
 
-  orca.panels.handle('router.deleteAccount', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.deleteAccount', async (input): Promise<SimpleMutationResult> => {
+    if (
+      !isPlainObject(input) ||
+      typeof input.accountId !== 'string' ||
+      !isSafeStorageKeySegment(input.accountId) ||
+      typeof input.expectedRevision !== 'number'
+    ) {
+      return { status: 'validation_failed', message: '删除账号参数无效。' }
+    }
     try {
       const res = await state.store.deleteAccount({
         accountId: input.accountId,
@@ -673,9 +813,17 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.setAccountEnabled', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.setAccountEnabled', async (input): Promise<SimpleMutationResult> => {
+    if (
+      !isPlainObject(input) ||
+      typeof input.accountId !== 'string' ||
+      !isSafeStorageKeySegment(input.accountId) ||
+      typeof input.expectedRevision !== 'number'
+    ) {
+      return { status: 'validation_failed', message: '账号状态参数无效。' }
+    }
     try {
       const cfg = await state.store.loadConfig()
       if (cfg.revision !== input.expectedRevision) {
@@ -724,15 +872,42 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.checkNow', async (input) => {
+  track(orca.panels.handle('router.checkNow', async (input) => {
+    if (!isPlainObject(input) || typeof input.accountId !== 'string' || !isSafeStorageKeySegment(input.accountId)) {
+      throw makeHostError('invalid_params', '无效的 accountId。')
+    }
+    const cfg = await loadConfigSafe(state)
+    const account = cfg?.accounts.find((a) => a.id === input.accountId)
+    if (!account) {
+      throw makeHostError('invalid_params', '未找到指定账号。')
+    }
+    if (!account.enabled) {
+      throw makeHostError('invalid_params', '账号已停用，无法执行立即检查。')
+    }
+    let folderIds: string[] | undefined
+    if (input.folderIds !== undefined) {
+      if (!Array.isArray(input.folderIds) || !input.folderIds.every((id) => typeof id === 'string' && isSafeStorageKeySegment(id))) {
+        throw makeHostError('invalid_params', 'folderIds 参数格式无效。')
+      }
+      const validIds = new Set(account.folders.map((f) => f.id))
+      if (!input.folderIds.every((id) => validIds.has(id))) {
+        throw makeHostError('invalid_params', 'folderIds 包含不存在的文件夹。')
+      }
+      folderIds = [...input.folderIds]
+    }
+    const existing = findActiveJob(state, 'check_now', account.id)
+    if (existing) {
+      return { jobId: existing.jobId, status: 'queued' as const }
+    }
+
     const jobId = state.idGen()
     const nowIso = new Date(state.nowFn()).toISOString()
     const job: JobSnapshotDto = {
       jobId,
       kind: 'check_now',
-      accountId: input.accountId,
+      accountId: account.id,
       status: 'queued',
       processedCount: 0,
       archivedCount: 0,
@@ -748,24 +923,72 @@ function registerHandlers(state: WorkerState): void {
     recordJob(state, job, true)
     scheduleSnapshotBroadcast(state)
 
-    void runCheckNowJob(state, jobId, input.accountId, input.folderIds)
+    void runCheckNowJob(state, jobId, account.id, folderIds)
     return { jobId, status: 'queued' as const }
-  })
+  }))
 
-  orca.panels.handle('router.backfill', async (input) => {
+  track(orca.panels.handle('router.backfill', async (input) => {
+    if (
+      !isPlainObject(input) ||
+      typeof input.accountId !== 'string' ||
+      !isSafeStorageKeySegment(input.accountId) ||
+      typeof input.folderId !== 'string' ||
+      !isSafeStorageKeySegment(input.folderId) ||
+      typeof input.dateSince !== 'string' ||
+      typeof input.dateUntil !== 'string'
+    ) {
+      throw makeHostError('invalid_params', '补扫参数格式无效。')
+    }
+    const cfg = await loadConfigSafe(state)
+    const account = cfg?.accounts.find((a) => a.id === input.accountId)
+    if (!account) {
+      throw makeHostError('invalid_params', '未找到指定账号。')
+    }
+    if (!account.enabled) {
+      throw makeHostError('invalid_params', '账号已停用，无法执行区间补扫。')
+    }
+    if (!account.folders.some((f) => f.id === input.folderId)) {
+      throw makeHostError('invalid_params', '指定文件夹不存在。')
+    }
+    const dateSince = input.dateSince.trim()
+    const dateUntil = input.dateUntil.trim()
+    try {
+      formatImapDate(dateSince)
+      formatImapDate(dateUntil)
+    } catch {
+      throw makeHostError('invalid_params', '补扫日期必须为有效的 YYYY-MM-DD（含闰年校验）。')
+    }
+    if (dateUntil < dateSince) {
+      throw makeHostError('invalid_params', '结束日期不能早于起始日期。')
+    }
+    let targetRuleId: string | undefined
+    if (input.targetRuleId !== undefined && input.targetRuleId !== '') {
+      if (typeof input.targetRuleId !== 'string' || !isSafeStorageKeySegment(input.targetRuleId)) {
+        throw makeHostError('invalid_params', 'targetRuleId 参数无效。')
+      }
+      if (!cfg?.rules.some((r) => r.id === input.targetRuleId)) {
+        throw makeHostError('invalid_params', '指定的 targetRuleId 不存在。')
+      }
+      targetRuleId = input.targetRuleId
+    }
+    const existing = findActiveJob(state, 'backfill', account.id)
+    if (existing) {
+      return { jobId: existing.jobId, status: 'queued' as const }
+    }
+
     const jobId = state.idGen()
     const nowIso = new Date(state.nowFn()).toISOString()
     const job: JobSnapshotDto = {
       jobId,
       kind: 'backfill',
-      accountId: input.accountId,
+      accountId: account.id,
       status: 'queued',
       processedCount: 0,
       archivedCount: 0,
       dispatchedCount: 0,
       skippedDuplicateCount: 0,
       failedCount: 0,
-      summary: `已提交区间补扫任务（${input.dateSince} 至 ${input.dateUntil}）。`,
+      summary: `已提交区间补扫任务（${dateSince} 至 ${dateUntil}）。`,
       errorSummary: null,
       startedAt: nowIso,
       updatedAt: nowIso,
@@ -774,16 +997,23 @@ function registerHandlers(state: WorkerState): void {
     recordJob(state, job, true)
     scheduleSnapshotBroadcast(state)
 
-    void runBackfillJob(state, jobId, input)
+    void runBackfillJob(state, jobId, {
+      accountId: account.id,
+      folderId: input.folderId,
+      dateSince,
+      dateUntil,
+      targetRuleId
+    })
     return { jobId, status: 'queued' as const }
-  })
+  }))
 
-  orca.panels.handle('router.getJob', async (input) => {
-    if (!input || typeof input.jobId !== 'string') return null
+  track(orca.panels.handle('router.getJob', async (input) => {
+    if (!isPlainObject(input) || typeof input.jobId !== 'string') return null
     return state.jobs.get(input.jobId) ?? null
-  })
+  }))
 
-  orca.panels.handle('router.listRules', async (input) => {
+  track(orca.panels.handle('router.listRules', async (input) => {
+    const safeInput = isPlainObject(input) ? input : {}
     const cfg = await loadConfigSafe(state)
     if (!cfg) {
       return { items: [], total: 0, nextCursor: null, configRevision: 0 }
@@ -791,12 +1021,19 @@ function registerHandlers(state: WorkerState): void {
     return buildRulePage({
       rules: cfg.rules,
       configRevision: cfg.revision,
-      cursor: input?.cursor,
-      limit: input?.limit
+      cursor: typeof safeInput.cursor === 'string' ? safeInput.cursor : undefined,
+      limit: typeof safeInput.limit === 'number' ? safeInput.limit : undefined
     })
-  })
+  }))
 
-  orca.panels.handle('router.saveRule', async (input): Promise<SaveRuleResult> => {
+  track(orca.panels.handle('router.saveRule', async (input): Promise<SaveRuleResult> => {
+    if (!isPlainObject(input) || !isPlainObject(input.rule) || typeof input.expectedRevision !== 'number') {
+      return {
+        status: 'validation_failed',
+        message: '规则保存参数格式无效。',
+        errors: ['请提供完整的规则配置与 expectedRevision。']
+      }
+    }
     try {
       const cfg = await state.store.loadConfig()
       if (cfg.revision !== input.expectedRevision) {
@@ -880,9 +1117,12 @@ function registerHandlers(state: WorkerState): void {
         errors: []
       }
     }
-  })
+  }))
 
-  orca.panels.handle('router.deleteRule', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.deleteRule', async (input): Promise<SimpleMutationResult> => {
+    if (!isPlainObject(input) || typeof input.ruleId !== 'string' || typeof input.expectedRevision !== 'number') {
+      return { status: 'validation_failed', message: '删除规则参数无效。' }
+    }
     try {
       const nextCfg = await state.store.deleteRule(input)
       if (isLiveState(state)) {
@@ -894,9 +1134,17 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.reorderRules', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.reorderRules', async (input): Promise<SimpleMutationResult> => {
+    if (
+      !isPlainObject(input) ||
+      typeof input.expectedRevision !== 'number' ||
+      !Array.isArray(input.orderedRuleIds) ||
+      !input.orderedRuleIds.every((id) => typeof id === 'string')
+    ) {
+      return { status: 'validation_failed', message: '重排规则参数无效。' }
+    }
     try {
       const nextCfg = await state.store.reorderRules(input)
       if (isLiveState(state)) {
@@ -908,9 +1156,35 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.listArchiveProfiles', async () => {
+  track(orca.panels.handle('router.moveRule', async (input): Promise<SimpleMutationResult> => {
+    if (
+      !isPlainObject(input) ||
+      typeof input.expectedRevision !== 'number' ||
+      typeof input.ruleId !== 'string' ||
+      (input.direction !== 'up' && input.direction !== 'down')
+    ) {
+      return { status: 'validation_failed', message: '移动规则参数无效。' }
+    }
+    try {
+      const nextCfg = await state.store.moveRule({
+        expectedRevision: input.expectedRevision,
+        ruleId: input.ruleId,
+        direction: input.direction
+      })
+      if (isLiveState(state)) {
+        await state.coordinator.reconcile(nextCfg)
+        state.orca.log(`rule moved direction=${input.direction}`)
+        scheduleSnapshotBroadcast(state)
+      }
+      return { status: 'ok', configRevision: nextCfg.revision }
+    } catch (err) {
+      return mapStoreMutationError(state, err)
+    }
+  }))
+
+  track(orca.panels.handle('router.listArchiveProfiles', async () => {
     const cfg = await loadConfigSafe(state)
     if (!cfg) {
       return { items: [], configRevision: 0 }
@@ -919,9 +1193,12 @@ function registerHandlers(state: WorkerState): void {
       profiles: cfg.archiveProfiles,
       configRevision: cfg.revision
     })
-  })
+  }))
 
-  orca.panels.handle('router.saveArchiveProfile', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.saveArchiveProfile', async (input): Promise<SimpleMutationResult> => {
+    if (!isPlainObject(input) || !isPlainObject(input.profile) || typeof input.expectedRevision !== 'number') {
+      return { status: 'validation_failed', message: '归档策略参数无效。' }
+    }
     try {
       const nextCfg = await state.store.saveArchiveProfile(input)
       if (isLiveState(state)) {
@@ -933,9 +1210,12 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.deleteArchiveProfile', async (input): Promise<SimpleMutationResult> => {
+  track(orca.panels.handle('router.deleteArchiveProfile', async (input): Promise<SimpleMutationResult> => {
+    if (!isPlainObject(input) || typeof input.profileId !== 'string' || typeof input.expectedRevision !== 'number') {
+      return { status: 'validation_failed', message: '删除归档策略参数无效。' }
+    }
     try {
       const nextCfg = await state.store.deleteArchiveProfile(input)
       if (isLiveState(state)) {
@@ -947,59 +1227,50 @@ function registerHandlers(state: WorkerState): void {
     } catch (err) {
       return mapStoreMutationError(state, err)
     }
-  })
+  }))
 
-  orca.panels.handle('router.listBots', async (_input, context) => {
+  track(orca.panels.handle('router.listBots', async (_input, context) => {
+    const { signal, dispose } = linkAbortSignals(context.signal, state.activeJobsAbort.signal)
     try {
-      const bots = await state.cli.listBots(context.signal)
-      return {
-        bots: bots.map((b) => ({
-          id: b.id,
-          name: b.name,
-          paused: Boolean(b.paused),
-          linked: Boolean(b.linked)
-        })),
-        errorSummary: null
-      }
+      const bots = await state.cli.listBots(signal)
+      return fitBotListBudget(bots, null)
     } catch {
       return {
         bots: [],
         errorSummary: '读取本地 Orca Bot 列表失败，请确认 CLI 可用。'
       }
+    } finally {
+      dispose()
     }
-  })
+  }))
 
-  orca.panels.handle('router.listBotChats', async (input, context) => {
-    if (!input || typeof input.botName !== 'string' || !input.botName.trim()) {
+  track(orca.panels.handle('router.listBotChats', async (input, context) => {
+    if (!isPlainObject(input) || typeof input.botName !== 'string' || !input.botName.trim()) {
       return { chats: [], errorSummary: '请先选择或填写 Bot 名称。' }
     }
+    const { signal, dispose } = linkAbortSignals(context.signal, state.activeJobsAbort.signal)
     try {
-      const chats = await state.cli.listBotChats(input.botName.trim(), context.signal)
-      return {
-        chats: chats.map((c) => ({
-          id: c.id,
-          title: c.title,
-          home: Boolean(c.home),
-          self: Boolean(c.self)
-        })),
-        errorSummary: null
-      }
+      const chats = await state.cli.listBotChats(input.botName.trim(), signal)
+      return fitChatListBudget(chats, null)
     } catch {
       return {
         chats: [],
         errorSummary: '读取指定 Bot 的可用会话失败。'
       }
+    } finally {
+      dispose()
     }
-  })
+  }))
 
-  orca.panels.handle('router.listRecords', async (input) => {
-    const offset = parseCursorOffset(input?.cursor)
-    const limit = clampPageLimit(input?.limit)
+  track(orca.panels.handle('router.listRecords', async (input) => {
+    const safeInput = isPlainObject(input) ? input : {}
+    const offset = parseCursorOffset(typeof safeInput.cursor === 'string' ? safeInput.cursor : undefined)
+    const limit = clampPageLimit(typeof safeInput.limit === 'number' ? safeInput.limit : undefined)
     try {
       const res = await state.store.listDispatchRecords({
-        accountId: input?.accountId,
-        ruleId: input?.ruleId,
-        status: input?.status,
+        accountId: typeof safeInput.accountId === 'string' ? safeInput.accountId : undefined,
+        ruleId: typeof safeInput.ruleId === 'string' ? safeInput.ruleId : undefined,
+        status: safeInput.status as Parameters<RouterStore['listDispatchRecords']>[0]['status'],
         offset,
         limit
       })
@@ -1011,10 +1282,10 @@ function registerHandlers(state: WorkerState): void {
     } catch {
       return { items: [], total: 0, nextCursor: null }
     }
-  })
+  }))
 
-  orca.panels.handle('router.getRecord', async (input) => {
-    if (!input || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
+  track(orca.panels.handle('router.getRecord', async (input) => {
+    if (!isPlainObject(input) || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
       return null
     }
     try {
@@ -1023,10 +1294,10 @@ function registerHandlers(state: WorkerState): void {
     } catch {
       return null
     }
-  })
+  }))
 
-  orca.panels.handle('router.redispatch', async (input): Promise<RedispatchResult> => {
-    if (!input || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
+  track(orca.panels.handle('router.redispatch', async (input): Promise<RedispatchResult> => {
+    if (!isPlainObject(input) || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
       return {
         status: 'rejected',
         reason: 'invalid_input',
@@ -1068,11 +1339,7 @@ function registerHandlers(state: WorkerState): void {
       const rule = cfg?.rules.find((r) => r.id === existing.ruleId)
       const profile = rule
         ? cfg?.archiveProfiles.find((p) => p.id === rule.archiveProfileId)
-        : cfg?.archiveProfiles.find((p) =>
-            existing.archiveDir === p.rootDirectory ||
-            existing.archiveDir.startsWith(`${p.rootDirectory}/`) ||
-            existing.archiveDir.startsWith(`${p.rootDirectory}\\`)
-          )
+        : cfg?.archiveProfiles.find((p) => isPathWithinRoot(p.rootDirectory, existing.archiveDir))
       if (!profile) {
         return {
           status: 'rejected',
@@ -1113,7 +1380,36 @@ function registerHandlers(state: WorkerState): void {
         parentRecordId: existing.id,
         errorSummary: mapDispatchErrorSummary(nextRecord.status, nextRecord.errorCode)
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof StoreError && (err.code === 'storage_corrupt' || err.code === 'schema_unsupported')) {
+        return {
+          status: 'rejected',
+          reason: 'storage_corrupt',
+          message: '存储记录损坏或版本不兼容，已拒绝重新唤起。'
+        }
+      }
+      if (err instanceof ArchiveError) {
+        return {
+          status: 'rejected',
+          reason: err.code === 'archive_corrupt' ? 'storage_corrupt' : 'archive_missing',
+          message: '本地归档包不存在、已损坏或越界，已拒绝重新唤起。'
+        }
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/currently sending|still "(?:pending|sending)"/i.test(msg)) {
+        return {
+          status: 'rejected',
+          reason: 'in_flight',
+          message: '该记录正在处理中，请勿重复唤起。'
+        }
+      }
+      if (/no valid Phase 2 target snapshot|target.*not found/i.test(msg)) {
+        return {
+          status: 'rejected',
+          reason: 'target_missing',
+          message: '原派发目标快照缺失或已失效，已拒绝静默切换目标。'
+        }
+      }
       return {
         status: 'rejected',
         reason: 'archive_missing',
@@ -1122,10 +1418,10 @@ function registerHandlers(state: WorkerState): void {
     } finally {
       state.activeRedispatchIds.delete(input.recordId)
     }
-  })
+  }))
 
-  orca.panels.handle('router.copyArchivePath', async (input): Promise<CopyArchivePathResult> => {
-    if (!input || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
+  track(orca.panels.handle('router.copyArchivePath', async (input): Promise<CopyArchivePathResult> => {
+    if (!isPlainObject(input) || typeof input.recordId !== 'string' || !isSafeStorageKeySegment(input.recordId)) {
       return { copied: false, path: null, reason: 'invalid_input' }
     }
     const record = await state.store.getDispatchRecord(input.recordId).catch(() => null)
@@ -1138,7 +1434,7 @@ function registerHandlers(state: WorkerState): void {
       return { copied: true, path: record.archiveDir }
     }
     return { copied: false, path: record.archiveDir, reason: 'clipboard_unavailable' }
-  })
+  }))
 }
 
 async function mapStoreMutationError(
@@ -1280,15 +1576,15 @@ async function runBackfillJob(
         status: res.status === 'aborted' ? 'aborted' : res.status === 'incomplete' ? 'incomplete' : 'completed',
         processedCount: res.processedCount,
         archivedCount: res.archivedCount,
-        dispatchedCount: 0,
+        dispatchedCount: res.dispatchedCount,
         skippedDuplicateCount: res.skippedDuplicateCount,
         failedCount: res.failedCount,
         summary:
           res.status === 'aborted'
             ? '补扫任务已取消。'
             : res.status === 'incomplete'
-              ? `补扫未完成（超出预算或部分异常）：命中区间 ${res.matchedDateCount}，新增归档 ${res.archivedCount}，去重 ${res.skippedDuplicateCount}。`
-              : `补扫完成：命中区间 ${res.matchedDateCount}，新增归档 ${res.archivedCount}，去重 ${res.skippedDuplicateCount}。`,
+              ? `补扫未完成（超出预算或部分异常）：命中区间 ${res.matchedDateCount}，新增归档 ${res.archivedCount}，派发 ${res.dispatchedCount}，去重 ${res.skippedDuplicateCount}。`
+              : `补扫完成：命中区间 ${res.matchedDateCount}，新增归档 ${res.archivedCount}，派发 ${res.dispatchedCount}，去重 ${res.skippedDuplicateCount}。`,
         errorSummary: res.status === 'incomplete' ? '补扫超出时间预算或部分失败，可缩小日期范围重试。' : null,
         updatedAt: finishedAt,
         finishedAt
@@ -1441,10 +1737,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cli,
     coordinator,
     snapshotTimer: null,
+    snapshotInFlight: false,
+    snapshotDirty: false,
+    snapshotSeq: 0,
+    lastPostedSnapshotSeq: 0,
     recordsTimer: null,
     pendingRecordsEvent: null,
     jobTimers: new Map(),
     pendingJobs: new Map(),
+    panelDisposables: [],
     lastStatusSignature: ''
   }
 
@@ -1524,6 +1825,14 @@ export async function deactivate(): Promise<void> {
   }
 
   await state.coordinator.stopAll(1_500).catch(() => {})
+  const disposables = state.panelDisposables.splice(0, state.panelDisposables.length)
+  for (const d of disposables) {
+    try {
+      d.dispose()
+    } catch {
+      // ignore
+    }
+  }
   state.lastDiagnostic = null
   state.secretProtection = 'unavailable'
   if (currentState === state) {

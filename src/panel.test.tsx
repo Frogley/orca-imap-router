@@ -170,7 +170,8 @@ test('preserves account draft during background snapshot broadcasts and warns on
 
   assert.equal(savedPassword, 'fresh-secret-code')
   assert.equal(view.valueOf({ label: '授权码输入框' }), '')
-  assert.ok(view.find({ text: /配置版本冲突/ }))
+  assert.ok(view.find({ label: /配置版本冲突/ }))
+  assert.ok(view.find({ text: '采用最新版本 v5 并重试提交' }))
   assert.equal(view.valueOf({ label: '账号名称' }), '编辑中名称')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
@@ -254,6 +255,11 @@ test('requires blocking Card/Callout confirmation before saving empty-condition 
   assert.equal(saveCalls, 1)
   assert.ok(view.find({ label: '空条件规则风险提醒' }))
   assert.ok(view.find({ text: '确认保存全部邮件规则' }))
+  // Major 11: editing input and switching away must stay locked while empty_rule confirmation is pending.
+  assert.equal(view.find({ label: '规则名称' })?.disabled, true)
+  await view.select({ label: '导航标签' }, 'overview')
+  await view.select({ label: '导航标签' }, 'rules')
+  assert.ok(view.find({ label: '空条件规则风险提醒' }))
 
   await view.press({ text: '确认保存全部邮件规则' })
   assert.equal(saveCalls, 2)
@@ -350,6 +356,132 @@ test('shows clipboard fallback input and requires confirmation before redispatch
   assert.ok(view.find({ label: '确认重复唤起风险' }))
   await view.press({ text: '确认重新唤起' })
   assert.equal(confirmedRedispatch, true)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('merges jobChanged terminal state over stale snapshotChanged, handles write rejections, and deletes archive profile with in_use guard', async () => {
+  const host = mockHost({
+    requests: {
+      'router.getSnapshot': () => baseSnapshot({ configRevision: 1 }),
+      'router.checkProtection': () => ({ status: 'os-keyring' }),
+      'router.listAccounts': () => emptyAccounts,
+      'router.listArchiveProfiles': () => ({
+        items: [
+          {
+            id: 'prof-1',
+            name: '默认归档',
+            rootDirectory: '/archive-root',
+            subdirectoryTemplate: '{YYYY-MM}/{shortId}',
+            extractLinks: true,
+            saveInlineParts: false,
+            maxMessageBytes: 32 * 1024 * 1024
+          }
+        ],
+        configRevision: 3
+      }),
+      'router.listRules': () => ({
+        items: [
+          {
+            id: 'r-1',
+            name: '规则一',
+            enabled: true,
+            priority: 10,
+            accountId: 'acc-1',
+            folderIds: [],
+            allowedSenders: [],
+            blockedSenders: [],
+            matchMode: 'all',
+            conditions: [{ field: 'subject', operator: 'contains', value: 'x' }],
+            archiveProfileId: 'prof-1',
+            markAsRead: false,
+            target: { id: 't-1', kind: 'local', notify: true }
+          },
+          {
+            id: 'r-2',
+            name: '规则二',
+            enabled: true,
+            priority: 20,
+            accountId: 'acc-1',
+            folderIds: [],
+            allowedSenders: [],
+            blockedSenders: [],
+            matchMode: 'all',
+            conditions: [{ field: 'subject', operator: 'contains', value: 'y' }],
+            archiveProfileId: 'prof-1',
+            markAsRead: false,
+            target: { id: 't-2', kind: 'local', notify: true }
+          }
+        ],
+        total: 2,
+        nextCursor: null,
+        configRevision: 3
+      }),
+      'router.listRecords': () => emptyRecords,
+      'router.deleteArchiveProfile': () => ({
+        status: 'in_use',
+        message: '该归档策略仍被规则引用'
+      }),
+      'router.deleteRule': () => {
+        throw new Error('simulated transport failure')
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Major 7: terminal jobChanged must not be downgraded by older running snapshotChanged.
+  await view.post('router.jobChanged', {
+    jobId: 'job-1',
+    kind: 'check_now',
+    accountId: 'acc-1',
+    status: 'completed',
+    processedCount: 2,
+    archivedCount: 1,
+    dispatchedCount: 1,
+    skippedDuplicateCount: 0,
+    failedCount: 0,
+    summary: '检查已完成',
+    errorSummary: null,
+    startedAt: '2026-12-26T10:00:00.000Z',
+    updatedAt: '2026-12-26T10:00:10.000Z',
+    finishedAt: '2026-12-26T10:00:10.000Z'
+  })
+  await view.post('router.snapshotChanged', {
+    ...baseSnapshot({ configRevision: 1 }),
+    activeJobs: [
+      {
+        jobId: 'job-1',
+        kind: 'check_now',
+        accountId: 'acc-1',
+        status: 'running',
+        processedCount: 0,
+        archivedCount: 0,
+        dispatchedCount: 0,
+        skippedDuplicateCount: 0,
+        failedCount: 0,
+        summary: '旧运行中状态',
+        errorSummary: null,
+        startedAt: '2026-12-26T10:00:00.000Z',
+        updatedAt: '2026-12-26T10:00:05.000Z',
+        finishedAt: null
+      }
+    ]
+  })
+  assert.ok(view.find({ label: /已完成/ }))
+  assert.equal(view.find({ label: /执行中/ }), null)
+
+  // Major 6 & Major 11: delete rule catch + delete archive profile in_use warning.
+  await view.select({ label: '导航标签' }, 'rules')
+  const delButtons = view.findAll({ text: '删除' })
+  assert.equal(delButtons.length, 3)
+  await view.press(delButtons[0])
+  assert.ok(view.find({ label: '删除规则失败' }))
+  await view.press(delButtons[2])
+  assert.ok(view.find({ label: '确认删除归档策略' }))
+  await view.press({ text: '确认删除归档策略' })
+  assert.ok(view.find({ label: '归档策略正在使用中' }))
+
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

@@ -13,8 +13,12 @@ import {
   buildRouterSnapshot,
   buildRulePage,
   buildStatusBarPayload,
+  enforceBroadcastBudget,
+  fitBotListBudget,
+  fitChatListBudget,
   projectAccountStatus,
   projectAccountSummary,
+  projectJobSnapshot,
   projectRecordDetail,
   serializedUtf8ByteLength,
   toDiagnosticSummaryDto
@@ -397,4 +401,126 @@ test('status bar payload stays within 64-char text and 256-char tooltip limits',
   assert.equal(bar.tone, 'danger')
   assert.ok(bar.text.length <= 64)
   assert.ok(bar.tooltip.length <= 256)
+})
+
+test('hard-caps oversized job ids, record detail fields, fallback payloads, bot/chat lists, and advances cursor on oversized single item', () => {
+  // Blocker 1: projectJobSnapshot truncates huge jobId/accountId and enforceBroadcastBudget never returns > maxBytes.
+  const hugeJob = projectJobSnapshot({
+    jobId: 'j'.repeat(250_000),
+    kind: 'check_now',
+    accountId: 'a'.repeat(250_000),
+    status: 'queued',
+    processedCount: 0,
+    archivedCount: 0,
+    dispatchedCount: 0,
+    skippedDuplicateCount: 0,
+    failedCount: 0,
+    summary: 's'.repeat(250_000),
+    errorSummary: 'e'.repeat(250_000),
+    startedAt: '2026-12-26T10:00:00.000Z',
+    updatedAt: '2026-12-26T10:00:00.000Z',
+    finishedAt: null
+  })
+  assert.ok(hugeJob.jobId.length <= 128)
+  assert.ok(hugeJob.accountId.length <= 128)
+  assert.ok(serializedUtf8ByteLength(hugeJob) <= MAX_BROADCAST_BYTES)
+
+  const hugeFallback = { label: '超'.repeat(100_000), detail: '大'.repeat(100_000) }
+  const boundedFallback = enforceBroadcastBudget(hugeFallback, hugeFallback, 512)
+  assert.ok(serializedUtf8ByteLength(boundedFallback) <= 512)
+
+  // Blocker 3: enforceRecordDetailBudget hard-caps receiptId, archiveDir, metaPath, and ids.
+  const hugeDetail = projectRecordDetail({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    id: `rec-${'i'.repeat(50_000)}`,
+    archiveId: 'a'.repeat(50_000),
+    archiveDir: `/archive/${'d'.repeat(100_000)}`,
+    metaPath: `/archive/${'m'.repeat(100_000)}/mail-meta.json`,
+    ruleId: `r-${'x'.repeat(50_000)}`,
+    targetId: 't-1',
+    targetKind: 'bot',
+    status: 'accepted',
+    markAsReadStatus: 'not_requested',
+    markAsReadError: null,
+    error: null,
+    createdAt: '2026-12-26T10:00:00.000Z',
+    updatedAt: '2026-12-26T10:00:00.000Z',
+    receiptId: 'rcpt-'.repeat(60_000),
+    accountId: 'acc-'.repeat(20_000),
+    folderId: 'fld-'.repeat(20_000)
+  })
+  assert.ok(serializedUtf8ByteLength(hugeDetail) <= MAX_RECORD_DETAIL_BYTES)
+  assert.ok(serializedUtf8ByteLength(hugeDetail) <= MAX_BROADCAST_BYTES)
+  assert.equal(hugeDetail.truncatedByBudget, true)
+
+  // Major 8: bot/chat list responses stay <= 200 KiB.
+  const manyBots = Array.from({ length: 1200 }, (_, i) => ({
+    id: `bot-${i}-${'b'.repeat(120)}`,
+    name: `BotName-${i}-${'名'.repeat(80)}`,
+    paused: false,
+    linked: false
+  }))
+  const botRes = fitBotListBudget(manyBots, null, 2048)
+  assert.ok(serializedUtf8ByteLength(botRes) <= 2048)
+  assert.ok(botRes.bots.length < manyBots.length)
+
+  const manyChats = Array.from({ length: 1200 }, (_, i) => ({
+    id: `chat-${i}-${'c'.repeat(120)}`,
+    title: `ChatTitle-${i}-${'题'.repeat(80)}`,
+    home: false,
+    self: false
+  }))
+  const chatRes = fitChatListBudget(manyChats, null, 2048)
+  assert.ok(serializedUtf8ByteLength(chatRes) <= 2048)
+  assert.ok(chatRes.chats.length < manyChats.length)
+
+  // Major 9: oversized single rule/account advances cursor (never stalls on same offset).
+  const hugeRules: RoutingRule[] = [
+    {
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      id: 'rule-huge-0',
+      name: '巨大规则'.repeat(50),
+      enabled: true,
+      priority: 1,
+      accountId: 'acc-0',
+      folderIds: Array.from({ length: 50 }, (_, i) => `folder-${i}`),
+      allowedSenders: Array.from({ length: 50 }, (_, i) => `sender-${i}@example.invalid`),
+      blockedSenders: Array.from({ length: 50 }, (_, i) => `blocked-${i}@example.invalid`),
+      matchMode: 'all',
+      conditions: Array.from({ length: 20 }, (_, i) => ({
+        field: 'subject' as const,
+        operator: 'contains' as const,
+        value: `kw-${i}-${'词'.repeat(100)}`
+      })),
+      archiveProfileId: 'prof-1',
+      markAsRead: false,
+      target: { id: 't-1', kind: 'bot', botName: 'demo', chatMode: 'new', promptTemplate: '模'.repeat(10_000) }
+    },
+    {
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      id: 'rule-normal-1',
+      name: 'Normal',
+      enabled: true,
+      priority: 2,
+      accountId: 'acc-0',
+      folderIds: [],
+      allowedSenders: [],
+      blockedSenders: [],
+      matchMode: 'all',
+      conditions: [],
+      archiveProfileId: 'prof-1',
+      markAsRead: false,
+      target: { id: 't-2', kind: 'local', notify: true }
+    }
+  ]
+  const tightPage = buildRulePage({
+    rules: hugeRules,
+    configRevision: 1,
+    cursor: '0',
+    limit: 2,
+    maxBytes: 256
+  })
+  assert.ok(serializedUtf8ByteLength(tightPage) <= 256)
+  assert.equal(tightPage.skippedOversized, 1)
+  assert.equal(tightPage.nextCursor, '1')
 })

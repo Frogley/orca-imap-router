@@ -202,6 +202,7 @@ export type BackfillFolderResult = {
   matchedDateCount: number
   processedCount: number
   archivedCount: number
+  dispatchedCount: number
   skippedDuplicateCount: number
   skippedOtherRuleCount: number
   noMatchCount: number
@@ -1595,6 +1596,7 @@ export async function backfillFolder(
       matchedDateCount: 0,
       processedCount: 0,
       archivedCount: 0,
+      dispatchedCount: 0,
       skippedDuplicateCount: 0,
       skippedOtherRuleCount: 0,
       noMatchCount: 0,
@@ -1623,6 +1625,7 @@ export async function backfillFolder(
         matchedDateCount: 0,
         processedCount: 0,
         archivedCount: 0,
+        dispatchedCount: 0,
         skippedDuplicateCount: 0,
         skippedOtherRuleCount: 0,
         noMatchCount: 0,
@@ -1639,6 +1642,7 @@ export async function backfillFolder(
       matchedDateCount: 0,
       processedCount: 0,
       archivedCount: 0,
+      dispatchedCount: 0,
       skippedDuplicateCount: 0,
       skippedOtherRuleCount: 0,
       noMatchCount: 0,
@@ -1657,6 +1661,7 @@ export async function backfillFolder(
       matchedDateCount: 0,
       processedCount: 0,
       archivedCount: 0,
+      dispatchedCount: 0,
       skippedDuplicateCount: 0,
       skippedOtherRuleCount: 0,
       noMatchCount: 0,
@@ -1668,6 +1673,7 @@ export async function backfillFolder(
   const summariesByUid = await fetchSummariesBatched(client, uids, batchSize)
   let processedCount = 0
   let archivedCount = 0
+  let dispatchedCount = 0
   let skippedDuplicateCount = 0
   let skippedOtherRuleCount = 0
   let noMatchCount = 0
@@ -1684,6 +1690,7 @@ export async function backfillFolder(
         matchedDateCount: uids.length,
         processedCount,
         archivedCount,
+        dispatchedCount,
         skippedDuplicateCount,
         skippedOtherRuleCount,
         noMatchCount,
@@ -1728,6 +1735,7 @@ export async function backfillFolder(
           matchedDateCount: uids.length,
           processedCount,
           archivedCount,
+          dispatchedCount,
           skippedDuplicateCount,
           skippedOtherRuleCount,
           noMatchCount,
@@ -1746,6 +1754,7 @@ export async function backfillFolder(
       } else if (outcome.kind === 'completed') {
         warnings.push(...outcome.warnings)
         if (outcome.archived) archivedCount += 1
+        if (outcome.dispatched) dispatchedCount += 1
       } else {
         warnings.push(...outcome.warnings)
         failedCount += 1
@@ -1767,6 +1776,7 @@ export async function backfillFolder(
             matchedDateCount: uids.length,
             processedCount,
             archivedCount,
+            dispatchedCount,
             skippedDuplicateCount,
             skippedOtherRuleCount,
             noMatchCount,
@@ -1785,6 +1795,7 @@ export async function backfillFolder(
           matchedDateCount: uids.length,
           processedCount,
           archivedCount,
+          dispatchedCount,
           skippedDuplicateCount,
           skippedOtherRuleCount,
           noMatchCount,
@@ -1804,6 +1815,7 @@ export async function backfillFolder(
     matchedDateCount: uids.length,
     processedCount,
     archivedCount,
+    dispatchedCount,
     skippedDuplicateCount,
     skippedOtherRuleCount,
     noMatchCount,

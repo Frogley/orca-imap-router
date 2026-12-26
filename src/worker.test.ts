@@ -349,6 +349,20 @@ test('blocks empty-condition rule save without matching digest/revision and reje
   })
   assert.equal(tampered.status, 'confirmation_required')
 
+  // Tampering with enabled, priority, or name MUST also require re-confirmation (Blocker 2).
+  for (const tamperedMeta of [
+    { ...emptyRule, enabled: false },
+    { ...emptyRule, priority: 1 },
+    { ...emptyRule, name: 'Renamed' }
+  ]) {
+    const res = await worker.request('router.saveRule', {
+      expectedRevision: prof.configRevision,
+      rule: tamperedMeta,
+      emptyConditionConfirmation: { digest: challenge.digest, revision: challenge.revision }
+    })
+    assert.equal(res.status, 'confirmation_required')
+  }
+
   const savedRule = await worker.request('router.saveRule', {
     expectedRevision: prof.configRevision,
     rule: emptyRule,
@@ -418,7 +432,21 @@ test('copyArchivePath reads only stored record archiveDir and falls back cleanly
   await worker.deactivate()
 })
 
-test('runs manual checkNow asynchronously as jobId and supports clean fast deactivation', async () => {
+async function waitFor<T>(
+  predicate: () => Promise<T | null | false>,
+  timeoutMs = 3_000,
+  intervalMs = 10
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const result = await predicate()
+    if (result) return result
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`)
+}
+
+test('runs manual checkNow asynchronously with validation, deduplication, and clean fast deactivation', async () => {
   main.setWorkerRuntimeDepsForTesting({
     throttleMs: 0,
     createImapClient: () => makeFakeImapClient(),
@@ -451,16 +479,194 @@ test('runs manual checkNow asynchronously as jobId and supports clean fast deact
   })
   assert.equal(acc.status, 'saved')
 
-  const queued = await worker.request('router.checkNow', { accountId: 'acc_manual' })
-  assert.equal(queued.status, 'queued')
-  assert.ok(queued.jobId)
+  // Blocker 1: invalid/oversized accountId, missing folder, invalid date must be rejected.
+  await assert.rejects(() =>
+    worker.request('router.checkNow', { accountId: 'x'.repeat(250_000) })
+  )
+  await assert.rejects(() =>
+    worker.request('router.backfill', {
+      accountId: 'acc_manual',
+      folderId: 'inbox',
+      dateSince: '2026-02-29',
+      dateUntil: '2026-03-01'
+    })
+  )
+  await assert.rejects(() =>
+    worker.request('router.backfill', {
+      accountId: 'acc_manual',
+      folderId: 'missing',
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-02'
+    })
+  )
 
-  await new Promise((resolve) => setTimeout(resolve, 40))
-  const job = await worker.request('router.getJob', { jobId: queued.jobId })
-  assert.ok(job)
-  assert.equal(job.status, 'completed')
+  // Major 4: concurrent checkNow for same account reuses the in-flight jobId.
+  const [first, second] = await Promise.all([
+    worker.request('router.checkNow', { accountId: 'acc_manual' }),
+    worker.request('router.checkNow', { accountId: 'acc_manual' })
+  ])
+  assert.equal(first.status, 'queued')
+  assert.equal(second.jobId, first.jobId)
+
+  const doneJob = await waitFor(async () => {
+    const job = await worker.request('router.getJob', { jobId: first.jobId })
+    return job && job.status === 'completed' ? job : null
+  })
+  assert.equal(doneJob.status, 'completed')
 
   const startDeactivate = Date.now()
   await worker.deactivate()
   assert.ok(Date.now() - startDeactivate < 1900)
+})
+
+test('bounds listBots/listBotChats to 200 KiB, aborts CLI on deactivate, supports moveRule and defensive non-object inputs', async () => {
+  let abortedOnDeactivate = false
+  main.setWorkerRuntimeDepsForTesting({
+    throttleMs: 0,
+    createImapClient: () => makeFakeImapClient(),
+    clipboardWriter: async () => false,
+    createCliClient: () => ({
+      async listBots(signal) {
+        if (signal?.aborted) {
+          abortedOnDeactivate = true
+          throw new Error('aborted')
+        }
+        return Array.from({ length: 1500 }, (_, i) => ({
+          id: `b-${i}-${'x'.repeat(100)}`,
+          name: `bot-${i}-${'名'.repeat(60)}`,
+          paused: false,
+          linked: false
+        }))
+      },
+      async listBotChats(_botName, signal) {
+        await new Promise<void>((_, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              abortedOnDeactivate = true
+              reject(new Error('aborted'))
+            },
+            { once: true }
+          )
+        })
+        return []
+      },
+      async sendHandoff() {
+        return { status: 'failed', errorCode: 'cli_unavailable', error: 'nope' }
+      }
+    })
+  })
+
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  const botList = await worker.request('router.listBots')
+  assert.ok(Buffer.byteLength(JSON.stringify(botList), 'utf8') <= 200 * 1024)
+  assert.ok(botList.bots.length < 1500)
+
+  // Defensive non-object input check (Minor 3).
+  const badSave = await worker.request('router.saveRule', null as unknown as Parameters<typeof worker.request<'router.saveRule'>>[1])
+  assert.equal(badSave.status, 'validation_failed')
+  const badCopy = await worker.request('router.copyArchivePath', null as unknown as Parameters<typeof worker.request<'router.copyArchivePath'>>[1])
+  assert.equal(badCopy.copied, false)
+
+  // Verify router.moveRule swaps priorities directly.
+  const acc = await worker.request('router.saveAccount', {
+    expectedRevision: 0,
+    account: {
+      id: 'acc_mv',
+      label: 'Move',
+      enabled: false,
+      preset: '163',
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      sendImapId: true,
+      syncMode: 'manual',
+      pollIntervalMinutes: 5,
+      folders: [{ id: 'inbox', name: 'INBOX', enabled: true }]
+    },
+    password: 'temp-auth-password'
+  })
+  assert.equal(acc.status, 'saved')
+  if (acc.status !== 'saved') return
+  const prof = await worker.request('router.saveArchiveProfile', {
+    expectedRevision: acc.configRevision,
+    profile: {
+      id: 'prof_mv',
+      name: 'Default',
+      rootDirectory: '/tmp-archive-root/',
+      subdirectoryTemplate: '{YYYY-MM}/{shortId}',
+      extractLinks: true,
+      saveInlineParts: false,
+      maxMessageBytes: 32 * 1024 * 1024
+    }
+  })
+  assert.equal(prof.status, 'ok')
+  if (prof.status !== 'ok') return
+  const r1 = await worker.request('router.saveRule', {
+    expectedRevision: prof.configRevision,
+    rule: {
+      id: 'r1',
+      name: 'First',
+      enabled: true,
+      priority: 10,
+      accountId: 'acc_mv',
+      folderIds: [],
+      allowedSenders: [],
+      blockedSenders: [],
+      matchMode: 'all',
+      conditions: [{ field: 'subject', operator: 'contains', value: 'a' }],
+      archiveProfileId: 'prof_mv',
+      markAsRead: false,
+      target: { id: 't1', kind: 'local', notify: true }
+    }
+  })
+  assert.equal(r1.status, 'saved')
+  if (r1.status !== 'saved') return
+  const r2 = await worker.request('router.saveRule', {
+    expectedRevision: r1.configRevision,
+    rule: {
+      id: 'r2',
+      name: 'Second',
+      enabled: true,
+      priority: 20,
+      accountId: 'acc_mv',
+      folderIds: [],
+      allowedSenders: [],
+      blockedSenders: [],
+      matchMode: 'all',
+      conditions: [{ field: 'subject', operator: 'contains', value: 'b' }],
+      archiveProfileId: 'prof_mv',
+      markAsRead: false,
+      target: { id: 't2', kind: 'local', notify: true }
+    }
+  })
+  assert.equal(r2.status, 'saved')
+  if (r2.status !== 'saved') return
+  const moved = await worker.request('router.moveRule', {
+    expectedRevision: r2.configRevision,
+    ruleId: 'r2',
+    direction: 'up'
+  })
+  assert.equal(moved.status, 'ok')
+  const listedRules = await worker.request('router.listRules')
+  assert.equal(listedRules.items[0]?.id, 'r2')
+  assert.equal(listedRules.items[0]?.priority, 10)
+  assert.equal(listedRules.items[1]?.id, 'r1')
+  assert.equal(listedRules.items[1]?.priority, 20)
+
+  // Deactivate aborts pending listBotChats call (Major 8).
+  const pendingChats = worker.request('router.listBotChats', { botName: 'demo' })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await worker.deactivate()
+  const chatsRes = await pendingChats
+  assert.equal(abortedOnDeactivate, true)
+  assert.deepEqual(chatsRes.chats, [])
 })
