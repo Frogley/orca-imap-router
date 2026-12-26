@@ -544,12 +544,17 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
       const sectionMatch = attrName.match(/^BODY\[([^\]]*)\](?:<(\d+)>)?$/)
       if (sectionMatch) {
         const section = sectionMatch[1]
-        const origin = sectionMatch[2] !== undefined ? Number(sectionMatch[2]) : null
-        if (section === '' && origin === null) {
+        const rawOrigin = sectionMatch[2]
+        const parsedOrigin = rawOrigin !== undefined ? Number(rawOrigin) : null
+        const validOrigin =
+          parsedOrigin !== null && Number.isSafeInteger(parsedOrigin) && parsedOrigin >= 0
+            ? parsedOrigin
+            : null
+        if (section === '' && rawOrigin === undefined) {
           if (sawBodyAttr) return null
           sawBodyAttr = true
           bodyBytes = bytes
-        } else if (section.startsWith('HEADER.FIELDS') && origin === null) {
+        } else if (section.startsWith('HEADER.FIELDS') && rawOrigin === undefined) {
           if (sawHeaderAttr) return null
           sawHeaderAttr = true
           headerBytes = bytes
@@ -557,7 +562,7 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
           // Keep partial BODY[]<origin> and specific MIME sections separate from full bodyBytes.
           bodySections.push({
             section,
-            origin: origin !== null && Number.isSafeInteger(origin) ? origin : null,
+            origin: validOrigin,
             bytes
           })
         }

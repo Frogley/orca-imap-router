@@ -249,4 +249,41 @@ test('preserves temp artifacts on rename failure and persists truncated oversize
   assert.equal(truncated.meta.message.headerDate, null)
   assert.equal(truncated.meta.attachments.length, 0)
   assert.ok(truncated.meta.warnings.includes('invalid_header_date_coerced_to_null'))
+
+  // M10: tampering with an archived attachment must prevent reuse.
+  const goodSource = { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 1, uid: 15 }
+  const good = await archiveMessage({
+    profile: makeProfile(root),
+    source: goodSource,
+    matchedRuleId: 'rule-1',
+    parsedMail: makeParsedMail(),
+    internalDate: '2026-12-26T08:01:00Z'
+  })
+  await fs.writeFile(path.join(good.archiveDir, 'attachments', 'bundle.zip'), 'tampered')
+  await assert.rejects(
+    () =>
+      archiveMessage({
+        profile: makeProfile(root),
+        source: goodSource,
+        matchedRuleId: 'rule-1',
+        parsedMail: makeParsedMail(),
+        internalDate: '2026-12-26T08:01:00Z'
+      }),
+    (err: unknown) => err instanceof ArchiveError && err.code === 'archive_corrupt'
+  )
+
+  // M09: root directory traversing an ancestor symlink must be rejected.
+  const realBase = await makeRunRoot('archive-real-base')
+  const linkBase = path.join(realBase, 'sym-parent')
+  await fs.symlink(realBase, linkBase)
+  await assert.rejects(
+    () =>
+      archiveMessage({
+        profile: makeProfile(path.join(linkBase, 'nested')),
+        source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 1, uid: 16 },
+        matchedRuleId: 'rule-1',
+        parsedMail: makeParsedMail()
+      }),
+    (err: unknown) => err instanceof ArchiveError && err.code === 'symlink_escape'
+  )
 })

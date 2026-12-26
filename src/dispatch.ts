@@ -53,6 +53,8 @@ export type DispatchArchiveInput = {
   parentRecordId?: string
   existingRecordId?: string
   initialMarkAsReadStatus?: MarkAsReadStatus
+  signal?: AbortSignal
+  isStale?: () => boolean
 }
 
 export function escapeForUntrustedFence(text: string): string {
@@ -241,14 +243,26 @@ async function executeTarget(
   metaPath: string,
   meta: MailMetaV1,
   deps: DispatchDeps,
-  retryRequestId?: string
+  options?: {
+    retryRequestId?: string
+    signal?: AbortSignal
+    isStale?: () => boolean
+  }
 ): Promise<DispatchRecord> {
-  await deps.store.updateDispatchRecord(recordId, (cur) => ({
-    ...cur,
-    status: 'sending',
-    error: null,
-    errorCode: undefined
-  }))
+  if (options?.isStale?.() || options?.signal?.aborted) {
+    throw new Error('Dispatch aborted before sending')
+  }
+  await deps.store.updateDispatchRecord(recordId, (cur) => {
+    if (cur.status !== 'pending' && !(options?.retryRequestId && cur.status === 'uncertain')) {
+      throw new Error(`Invalid dispatch state transition: ${cur.status} -> sending`)
+    }
+    return {
+      ...cur,
+      status: 'sending',
+      error: null,
+      errorCode: undefined
+    }
+  })
 
   if (target.kind === 'local') {
     if (!target.notify) {
@@ -295,10 +309,10 @@ async function executeTarget(
     }
   }
 
-  const handoff = buildHandoffInput(target, archiveDir, metaPath, meta, retryRequestId)
+  const handoff = buildHandoffInput(target, archiveDir, metaPath, meta, options?.retryRequestId)
   let outcome
   try {
-    outcome = await deps.cli.sendHandoff(handoff)
+    outcome = await deps.cli.sendHandoff(handoff, options?.signal)
   } catch (err) {
     return deps.store.updateDispatchRecord(recordId, (cur) => ({
       ...cur,
@@ -340,6 +354,7 @@ async function executeTarget(
 /**
  * Execute the full dispatch state machine (`pending -> sending -> accepted/failed/uncertain/skipped`).
  * Explicitly rejects `automation` and `webhook` in Phase 2 without calling any CLI or network.
+ * Guards state transitions strictly under the per-record lock.
  */
 export async function dispatchArchive(
   input: DispatchArchiveInput,
@@ -350,68 +365,82 @@ export async function dispatchArchive(
   const nowIso = new Date(nowFn()).toISOString()
   const recordId = input.existingRecordId ?? idGen()
 
-  if (!isPhase2DispatchTarget(input.target)) {
-    const failedRecord: DispatchRecord = {
-      schemaVersion: STORAGE_SCHEMA_VERSION,
-      id: recordId,
-      archiveId: input.archiveId,
-      archiveDir: input.archiveDir,
-      metaPath: input.metaPath,
-      ruleId: input.ruleId,
-      targetId: input.target.id,
-      targetKind: input.target.kind,
-      status: 'failed',
-      markAsReadStatus: input.initialMarkAsReadStatus ?? 'skipped',
-      markAsReadError: null,
-      errorCode: 'unsupported_target',
-      error: `Dispatch target kind "${input.target.kind}" is not supported in Phase 2`,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      accountId: input.meta.source.accountId,
-      folderId: input.meta.source.folderId,
-      uidValidity: input.meta.source.uidValidity,
-      uid: input.meta.source.uid,
-      attempt: input.attempt ?? 1,
-      ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
-      truncated: input.meta.truncated
+  return deps.store.withRecordLock(recordId, async () => {
+    if (!isPhase2DispatchTarget(input.target)) {
+      const failedRecord: DispatchRecord = {
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        id: recordId,
+        archiveId: input.archiveId,
+        archiveDir: input.archiveDir,
+        metaPath: input.metaPath,
+        ruleId: input.ruleId,
+        targetId: input.target.id,
+        targetKind: input.target.kind,
+        status: 'failed',
+        markAsReadStatus: input.initialMarkAsReadStatus ?? 'skipped',
+        markAsReadError: null,
+        errorCode: 'unsupported_target',
+        error: `Dispatch target kind "${input.target.kind}" is not supported in Phase 2`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        accountId: input.meta.source.accountId,
+        folderId: input.meta.source.folderId,
+        uidValidity: input.meta.source.uidValidity,
+        uid: input.meta.source.uid,
+        attempt: input.attempt ?? 1,
+        ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
+        truncated: input.meta.truncated
+      }
+      return deps.store.saveDispatchRecord(failedRecord)
     }
-    return deps.store.saveDispatchRecord(failedRecord)
-  }
 
-  const targetSnapshot = cloneTargetSnapshot(input.target)
-  const pendingRecord = input.existingRecordId
-    ? await deps.store.getDispatchRecord(input.existingRecordId)
-    : null
+    const targetSnapshot = cloneTargetSnapshot(input.target)
+    const existingRecord = input.existingRecordId
+      ? await deps.store.getDispatchRecord(input.existingRecordId)
+      : null
 
-  if (!pendingRecord) {
-    const initial: DispatchRecord = {
-      schemaVersion: STORAGE_SCHEMA_VERSION,
-      id: recordId,
-      archiveId: input.archiveId,
-      archiveDir: input.archiveDir,
-      metaPath: input.metaPath,
-      ruleId: input.ruleId,
-      targetId: targetSnapshot.id,
-      targetKind: targetSnapshot.kind,
-      status: 'pending',
-      markAsReadStatus: input.initialMarkAsReadStatus ?? 'not_requested',
-      markAsReadError: null,
-      error: null,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      accountId: input.meta.source.accountId,
-      folderId: input.meta.source.folderId,
-      uidValidity: input.meta.source.uidValidity,
-      uid: input.meta.source.uid,
-      attempt: input.attempt ?? 1,
-      ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
-      targetSnapshot,
-      truncated: input.meta.truncated
+    if (existingRecord) {
+      if (existingRecord.archiveId !== input.archiveId || existingRecord.ruleId !== input.ruleId) {
+        throw new Error(`Dispatch record "${recordId}" identity mismatch`)
+      }
+      if (existingRecord.status !== 'pending') {
+        throw new Error(
+          `Dispatch record "${recordId}" is already in status "${existingRecord.status}"; refusing duplicate dispatch`
+        )
+      }
+    } else {
+      const initial: DispatchRecord = {
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        id: recordId,
+        archiveId: input.archiveId,
+        archiveDir: input.archiveDir,
+        metaPath: input.metaPath,
+        ruleId: input.ruleId,
+        targetId: targetSnapshot.id,
+        targetKind: targetSnapshot.kind,
+        status: 'pending',
+        markAsReadStatus: input.initialMarkAsReadStatus ?? 'not_requested',
+        markAsReadError: null,
+        error: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        accountId: input.meta.source.accountId,
+        folderId: input.meta.source.folderId,
+        uidValidity: input.meta.source.uidValidity,
+        uid: input.meta.source.uid,
+        attempt: input.attempt ?? 1,
+        ...(input.parentRecordId ? { parentRecordId: input.parentRecordId } : {}),
+        targetSnapshot,
+        truncated: input.meta.truncated
+      }
+      await deps.store.saveDispatchRecord(initial)
     }
-    await deps.store.saveDispatchRecord(initial)
-  }
 
-  return executeTarget(recordId, targetSnapshot, input.archiveDir, input.metaPath, input.meta, deps)
+    return executeTarget(recordId, targetSnapshot, input.archiveDir, input.metaPath, input.meta, deps, {
+      signal: input.signal,
+      isStale: input.isStale
+    })
+  })
 }
 
 /**
@@ -422,6 +451,7 @@ export async function redispatchArchive(
   input: {
     recordId: string
     archiveRoot: string
+    signal?: AbortSignal
   },
   deps: DispatchDeps
 ): Promise<DispatchRecord> {
@@ -429,6 +459,11 @@ export async function redispatchArchive(
     const parent = await deps.store.getDispatchRecord(input.recordId)
     if (!parent) {
       throw new Error(`Dispatch record "${input.recordId}" not found`)
+    }
+    if (parent.status === 'pending' || parent.status === 'sending') {
+      throw new Error(
+        `Dispatch record "${input.recordId}" is still "${parent.status}"; cannot redispatch an in-flight record`
+      )
     }
     if (!parent.targetSnapshot || !isPhase2DispatchTarget(parent.targetSnapshot)) {
       throw new Error(`Dispatch record "${input.recordId}" has no valid Phase 2 target snapshot`)
@@ -465,7 +500,8 @@ export async function redispatchArchive(
         target: parent.targetSnapshot,
         attempt: (parent.attempt ?? 1) + 1,
         parentRecordId: parent.id,
-        initialMarkAsReadStatus: 'skipped'
+        initialMarkAsReadStatus: 'skipped',
+        signal: input.signal
       },
       deps
     )
@@ -473,13 +509,14 @@ export async function redispatchArchive(
 }
 
 /**
- * Replay an `uncertain` dispatch ONLY when the CLI previously returned a replayable requestId.
+ * Replay an `uncertain` dispatch ONLY when the CLI previously returned a replayable `retryRequestId`.
  * Refuses to invent or substitute synthetic retry IDs.
  */
 export async function retryUncertainRequest(
   input: {
     recordId: string
     archiveRoot: string
+    signal?: AbortSignal
   },
   deps: DispatchDeps
 ): Promise<DispatchRecord> {
@@ -492,7 +529,7 @@ export async function retryUncertainRequest(
       throw new Error(`Only uncertain dispatch records can be replayed via --retry-request`)
     }
     if (!record.requestId) {
-      throw new Error(`no_retry_request_id: record "${input.recordId}" has no CLI-issued requestId`)
+      throw new Error(`no_retry_request_id: record "${input.recordId}" has no CLI-issued retryRequestId`)
     }
     if (!record.targetSnapshot || record.targetSnapshot.kind === 'local') {
       throw new Error(`Record "${input.recordId}" cannot be replayed via CLI`)
@@ -512,7 +549,10 @@ export async function retryUncertainRequest(
       bundle.metaPath,
       bundle.meta,
       deps,
-      record.requestId
+      {
+        retryRequestId: record.requestId,
+        signal: input.signal
+      }
     )
   })
 }

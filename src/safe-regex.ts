@@ -172,9 +172,9 @@ const DOT_EXCLUDED_RANGES: readonly CodePointRange[] = [
   { start: 0x2028, end: 0x2029 }
 ]
 
-function expandAsciiCase(ranges: readonly CodePointRange[]): CodePointRange[] {
+function expandCaseRanges(raw: readonly CodePointRange[]): CodePointRange[] {
   const extra: CodePointRange[] = []
-  for (const r of ranges) {
+  for (const r of raw) {
     extra.push(r)
     const upperStart = Math.max(r.start, 0x41)
     const upperEnd = Math.min(r.end, 0x5a)
@@ -186,6 +186,20 @@ function expandAsciiCase(ranges: readonly CodePointRange[]): CodePointRange[] {
     if (lowerStart <= lowerEnd) {
       extra.push({ start: lowerStart - 0x20, end: lowerEnd - 0x20 })
     }
+    // Fold non-ASCII single-code-point case mappings for small ranges so static overlap checks match runtime `i`.
+    if (r.end > 0x7f && r.end - r.start <= 512) {
+      for (let cp = Math.max(0x80, r.start); cp <= r.end; cp++) {
+        const ch = String.fromCodePoint(cp)
+        for (const variant of [ch.toLowerCase(), ch.toUpperCase()]) {
+          if (variant !== ch) {
+            const vcp = variant.codePointAt(0)
+            if (vcp !== undefined && variant.length === String.fromCodePoint(vcp).length) {
+              extra.push({ start: vcp, end: vcp })
+            }
+          }
+        }
+      }
+    }
   }
   return mergeRanges(extra)
 }
@@ -194,7 +208,7 @@ function effectiveRanges(matcher: CharSetMatcher, ignoreCase: boolean): CodePoin
   if (matcher.dot) {
     return invertRanges(DOT_EXCLUDED_RANGES)
   }
-  const base = ignoreCase ? expandAsciiCase(matcher.ranges) : mergeRanges(matcher.ranges)
+  const base = ignoreCase ? expandCaseRanges(matcher.ranges) : mergeRanges(matcher.ranges)
   return matcher.negated ? invertRanges(base) : base
 }
 
@@ -729,7 +743,25 @@ class RegexParser {
         throw new SafeRegexError('invalid_syntax', '非法的 \\u 四位十六进制转义。')
       }
       this.pos += 4
-      const cp = parseHexValue(hex)
+      let cp = parseHexValue(hex)
+      if (this.unicode && cp >= 0xd800 && cp <= 0xdbff) {
+        // Combine UTF-16 surrogate pair escapes in unicode mode (e.g. \uD83D\uDE80).
+        if (this.pattern.slice(this.pos, this.pos + 2) === '\\u') {
+          const lowHex = this.pattern.slice(this.pos + 2, this.pos + 6)
+          if (lowHex.length === 4) {
+            const lowCp = parseHexValue(lowHex)
+            if (lowCp >= 0xdc00 && lowCp <= 0xdfff) {
+              this.pos += 6
+              cp = 0x10000 + ((cp - 0xd800) << 10) + (lowCp - 0xdc00)
+              return { ranges: [{ start: cp, end: cp }], negated: false, dot: false }
+            }
+          }
+        }
+        throw new SafeRegexError('invalid_syntax', 'Unicode 模式下不支持孤立的高代理转义。')
+      }
+      if (this.unicode && cp >= 0xdc00 && cp <= 0xdfff) {
+        throw new SafeRegexError('invalid_syntax', 'Unicode 模式下不支持孤立的低代理转义。')
+      }
       return { ranges: [{ start: cp, end: cp }], negated: false, dot: false }
     }
 
@@ -842,6 +874,65 @@ function analyzeAlternationOverlap(branches: readonly RegexAstNode[], ignoreCase
   return false
 }
 
+function hasNestedOverlappingAlt(node: RegexAstNode, ignoreCase: boolean): boolean {
+  switch (node.kind) {
+    case 'empty':
+    case 'anchor':
+    case 'charset':
+      return false
+    case 'alt':
+      if (analyzeAlternationOverlap(node.branches, ignoreCase)) return true
+      return node.branches.some((b) => hasNestedOverlappingAlt(b, ignoreCase))
+    case 'seq':
+      return node.items.some((item) => hasNestedOverlappingAlt(item, ignoreCase))
+    case 'repeat':
+      return hasNestedOverlappingAlt(node.child, ignoreCase)
+  }
+}
+
+function collectLastRanges(node: RegexAstNode, ignoreCase: boolean): CodePointRange[] {
+  switch (node.kind) {
+    case 'empty':
+    case 'anchor':
+      return []
+    case 'charset':
+      return effectiveRanges(node.matcher, ignoreCase)
+    case 'alt':
+      return mergeRanges(node.branches.flatMap((b) => collectLastRanges(b, ignoreCase)))
+    case 'seq': {
+      const all: CodePointRange[] = []
+      for (let i = node.items.length - 1; i >= 0; i--) {
+        all.push(...collectLastRanges(node.items[i], ignoreCase))
+        if (!isNullable(node.items[i])) break
+      }
+      return mergeRanges(all)
+    }
+    case 'repeat':
+      return collectLastRanges(node.child, ignoreCase)
+  }
+}
+
+function hasAmbiguousRepeatSequence(node: RegexAstNode, ignoreCase: boolean): boolean {
+  if (node.kind !== 'seq' || node.items.length < 2) return false
+  for (let k = 1; k < node.items.length; k++) {
+    const prefix: RegexAstNode = { kind: 'seq', items: node.items.slice(0, k) }
+    const suffix: RegexAstNode = { kind: 'seq', items: node.items.slice(k) }
+    const prefixFirst = collectFirstRanges(prefix, ignoreCase)
+    const suffixFirst = collectFirstRanges(suffix, ignoreCase)
+    if (isNullable(prefix) && rangesOverlap(prefixFirst, suffixFirst)) {
+      return true
+    }
+    // Reject nullable suffixes overlapping the loop head (e.g. `(aa?)+`).
+    if (isNullable(suffix) && rangesOverlap(collectLastRanges(prefix, ignoreCase), suffixFirst)) {
+      return true
+    }
+    if (isNullable(suffix) && rangesOverlap(prefixFirst, suffixFirst)) {
+      return true
+    }
+  }
+  return false
+}
+
 function validateAstSafety(node: RegexAstNode, ignoreCase: boolean): void {
   switch (node.kind) {
     case 'empty':
@@ -898,34 +989,17 @@ function validateAstSafety(node: RegexAstNode, ignoreCase: boolean): void {
             '禁止嵌套重复量词（星高大于 1，防 ReDoS）。'
           )
         }
-        if (node.child.kind === 'alt' && analyzeAlternationOverlap(node.child.branches, ignoreCase)) {
+        if (hasNestedOverlappingAlt(node.child, ignoreCase)) {
           throw new SafeRegexError(
             'overlapping_alternation',
             '禁止重复包裹首字符集重叠的交替分支（防 ReDoS）。'
           )
         }
-        if (node.child.kind === 'seq') {
-          for (const item of node.child.items) {
-            if (item.kind === 'alt' && analyzeAlternationOverlap(item.branches, ignoreCase)) {
-              throw new SafeRegexError(
-                'overlapping_alternation',
-                '禁止重复包裹首字符集重叠的交替分支（防 ReDoS）。'
-              )
-            }
-          }
-          if (node.child.items.length >= 2) {
-            const first = collectFirstRanges(node.child.items[0], ignoreCase)
-            const restAll = collectFirstRanges(
-              { kind: 'seq', items: node.child.items.slice(1) },
-              ignoreCase
-            )
-            if (isNullable(node.child.items[0]) && rangesOverlap(first, restAll)) {
-              throw new SafeRegexError(
-                'ambiguous_repetition',
-                '禁止存在歧义重叠的重复序列（防 ReDoS）。'
-              )
-            }
-          }
+        if (hasAmbiguousRepeatSequence(node.child, ignoreCase)) {
+          throw new SafeRegexError(
+            'ambiguous_repetition',
+            '禁止存在歧义重叠的重复序列（防 ReDoS）。'
+          )
         }
       }
       validateAstSafety(node.child, ignoreCase)

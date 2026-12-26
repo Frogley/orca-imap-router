@@ -41,6 +41,7 @@ function createStoreWithAccount(syncMode: 'auto' | 'poll' | 'manual', foldersEna
   const store = new RouterStore({
     storage,
     secrets,
+    getSecretProtection: async () => 'os-keyring',
     now: () => Date.parse('2026-12-26T03:00:00.000Z')
   })
   const config: RouterConfig = {
@@ -161,31 +162,60 @@ const noopCli: OrcaCliClient = {
   }
 }
 
-test('manual mode creates short-lived connections on demand and never starts background polling', async () => {
+test('manual mode creates short-lived connections on demand, serializes concurrent tasks, and rejects disabled accounts', async () => {
   const events: string[] = []
+  let activeConnections = 0
+  let maxConcurrentConnections = 0
   const { store, config } = createStoreWithAccount('manual')
   const coordinator = new AccountCoordinator({
     store,
     cli: noopCli,
-    createClient: () => createFakeSyncClient(events)
+    createClient: () => {
+      const base = createFakeSyncClient(events)
+      return {
+        ...base,
+        async connect() {
+          activeConnections += 1
+          maxConcurrentConnections = Math.max(maxConcurrentConnections, activeConnections)
+          events.push('connect')
+          await new Promise((r) => setTimeout(r, 15))
+        },
+        async close() {
+          activeConnections -= 1
+          events.push('close')
+        },
+        destroy() {
+          activeConnections = Math.max(0, activeConnections - 1)
+          events.push('destroy')
+        }
+      }
+    }
   })
 
   await coordinator.reconcile(config)
-  assert.deepEqual(events, [])
+  assert.equal(events.length, 0)
 
-  const res = await coordinator.triggerCheckNow('acc-1')
+  const [res] = await Promise.all([
+    coordinator.triggerCheckNow('acc-1'),
+    coordinator.triggerBackfill({
+      accountId: 'acc-1',
+      folderId: 'inbox',
+      dateSince: '2026-12-20',
+      dateUntil: '2026-12-26'
+    })
+  ])
   assert.equal(res.length, 1)
   assert.equal(res[0].initializedNow, true)
+  assert.equal(maxConcurrentConnections, 1)
   assert.ok(events.includes('connect'))
   assert.ok(events.includes('close'))
 
-  const bf = await coordinator.triggerBackfill({
-    accountId: 'acc-1',
-    folderId: 'inbox',
-    dateSince: '2026-12-20',
-    dateUntil: '2026-12-26'
+  // M22: disabled account must reject manual triggers.
+  await coordinator.reconcile({
+    ...config,
+    accounts: [{ ...config.accounts[0], enabled: false }]
   })
-  assert.equal(bf.status, 'complete')
+  await assert.rejects(() => coordinator.triggerCheckNow('acc-1'), /disabled/)
   await coordinator.stopAll()
 })
 

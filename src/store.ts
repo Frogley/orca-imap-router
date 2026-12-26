@@ -180,10 +180,28 @@ export function computeRuleConfirmationDigest(
   return createHash('sha256').update(canonical, 'utf8').digest('hex')
 }
 
+export type ArchiveIntentRecord = {
+  schemaVersion: typeof STORAGE_SCHEMA_VERSION
+  archiveId: string
+  ruleId: string
+  recordId: string
+  accountId: string
+  folderId: string
+  uidValidity: number
+  uid: number
+  dateIso: string
+  archiveDir?: string
+  metaPath?: string
+  createdAt: string
+}
+
+function encodeKeySegment(label: string, value: string): string {
+  assertSafeKeySegment(label, value)
+  return `${value.length}_${value}`
+}
+
 export function formatCursorKey(accountId: string, folderId: string): string {
-  assertSafeKeySegment('accountId', accountId)
-  assertSafeKeySegment('folderId', folderId)
-  return `${STORAGE_KEYS.cursorPrefix}${accountId}.${folderId}`
+  return `${STORAGE_KEYS.cursorPrefix}${encodeKeySegment('accountId', accountId)}.${encodeKeySegment('folderId', folderId)}`
 }
 
 export function formatProcessedIndexKey(
@@ -191,12 +209,10 @@ export function formatProcessedIndexKey(
   folderId: string,
   uidValidity: number
 ): string {
-  assertSafeKeySegment('accountId', accountId)
-  assertSafeKeySegment('folderId', folderId)
   if (!Number.isSafeInteger(uidValidity) || uidValidity < 0) {
     throw new StoreError('validation_failed', 'uidValidity must be a non-negative integer')
   }
-  return `${STORAGE_KEYS.processedPrefix}${accountId}.${folderId}.${uidValidity}.index`
+  return `${STORAGE_KEYS.processedPrefix}${encodeKeySegment('accountId', accountId)}.${encodeKeySegment('folderId', folderId)}.${uidValidity}.index`
 }
 
 export function formatProcessedShardKey(
@@ -206,14 +222,26 @@ export function formatProcessedShardKey(
   rangeStart: number,
   rangeEnd: number
 ): string {
-  assertSafeKeySegment('accountId', accountId)
-  assertSafeKeySegment('folderId', folderId)
-  return `${STORAGE_KEYS.processedPrefix}${accountId}.${folderId}.${uidValidity}.${rangeStart}-${rangeEnd}`
+  return `${STORAGE_KEYS.processedPrefix}${encodeKeySegment('accountId', accountId)}.${encodeKeySegment('folderId', folderId)}.${uidValidity}.${rangeStart}-${rangeEnd}`
+}
+
+export function formatArchiveIntentStorageKey(
+  accountId: string,
+  folderId: string,
+  uidValidity: number,
+  uid: number
+): string {
+  if (!Number.isSafeInteger(uidValidity) || uidValidity < 0) {
+    throw new StoreError('validation_failed', 'uidValidity must be a non-negative integer')
+  }
+  if (!Number.isSafeInteger(uid) || uid < 1) {
+    throw new StoreError('validation_failed', 'uid must be a positive integer')
+  }
+  return `${STORAGE_KEYS.processedPrefix}${encodeKeySegment('accountId', accountId)}.${encodeKeySegment('folderId', folderId)}.${uidValidity}.intent.${uid}`
 }
 
 export function formatDispatchRecordKey(recordId: string): string {
-  assertSafeKeySegment('recordId', recordId)
-  return `${STORAGE_KEYS.dispatchPrefix}${recordId}`
+  return `${STORAGE_KEYS.dispatchPrefix}${encodeKeySegment('recordId', recordId)}`
 }
 
 export function formatDispatchIndexPageKey(page: number): string {
@@ -275,7 +303,8 @@ export class RouterStore {
   constructor(deps: RouterStoreDeps) {
     this.storage = deps.storage
     this.secrets = deps.secrets
-    this.getSecretProtection = deps.getSecretProtection ?? (async () => 'os-keyring')
+    // Fail closed when secret protection adapter is omitted (never assume os-keyring).
+    this.getSecretProtection = deps.getSecretProtection ?? (async () => 'unavailable')
     this.nowFn = deps.now ?? Date.now
     this.idGen = deps.idGenerator ?? randomUUID
     this.maxProcessedKeys = deps.maxProcessedKeys ?? DEFAULT_MAX_PROCESSED_KEYS
@@ -306,7 +335,12 @@ export class RouterStore {
   }
 
   private async assertKeyringAvailable(): Promise<void> {
-    const status = await this.getSecretProtection()
+    let status: SecretProtectionStatus = 'unavailable'
+    try {
+      status = await this.getSecretProtection()
+    } catch {
+      status = 'unavailable'
+    }
     if (status !== 'os-keyring') {
       throw new StoreError(
         'keyring_unavailable',
@@ -451,16 +485,17 @@ export class RouterStore {
       try {
         if (newPassword) {
           const nextRef = this.makeSecretRef(input.account.id, 'auth')
-          await this.secrets.set(nextRef, newPassword)
+          // Pre-register before set() so a throw after persistence still triggers cleanup.
           createdSecretKeys.push(nextRef)
+          await this.secrets.set(nextRef, newPassword)
           if (existing?.secretRef) obsoleteSecretKeys.push(existing.secretRef)
           secretRef = nextRef
         }
 
         if (input.account.proxy && newProxyAuth) {
           const nextProxyRef = this.makeSecretRef(input.account.id, 'proxy')
-          await this.secrets.set(nextProxyRef, JSON.stringify(newProxyAuth))
           createdSecretKeys.push(nextProxyRef)
+          await this.secrets.set(nextProxyRef, JSON.stringify(newProxyAuth))
           if (existing?.proxy?.secretRef && !obsoleteSecretKeys.includes(existing.proxy.secretRef)) {
             obsoleteSecretKeys.push(existing.proxy.secretRef)
           }
@@ -794,18 +829,25 @@ export class RouterStore {
         checked.errors
       )
     }
+    if (checked.value.accountId !== accountId || checked.value.folderId !== folderId) {
+      throw new StoreError('storage_corrupt', `Cursor "${key}" identity mismatch`)
+    }
     return checked.value
   }
 
   async saveCursor(cursor: CursorState): Promise<CursorState> {
     const key = formatCursorKey(cursor.accountId, cursor.folderId)
+    const existingRaw = await this.storage.get(key)
+    if (existingRaw !== null && existingRaw !== undefined) {
+      this.parseVersionedObject(existingRaw, key)
+    }
+    this.parseVersionedObject(cursor, key)
     const trimmedKeys =
       cursor.processedKeys.length > this.maxProcessedKeys
         ? cursor.processedKeys.slice(-this.maxProcessedKeys)
         : [...cursor.processedKeys]
     const next: CursorState = {
       ...cursor,
-      schemaVersion: STORAGE_SCHEMA_VERSION,
       processedKeys: trimmedKeys,
       updatedAt: cursor.updatedAt || this.nowIso()
     }
@@ -819,6 +861,55 @@ export class RouterStore {
     }
     await this.storage.set(key, checked.value)
     return checked.value
+  }
+
+  async getArchiveIntent(
+    accountId: string,
+    folderId: string,
+    uidValidity: number,
+    uid: number
+  ): Promise<ArchiveIntentRecord | null> {
+    const key = formatArchiveIntentStorageKey(accountId, folderId, uidValidity, uid)
+    const raw = await this.storage.get(key)
+    if (raw === null || raw === undefined) return null
+    this.parseVersionedObject(raw, key)
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new StoreError('storage_corrupt', `Archive intent "${key}" is invalid`)
+    }
+    const rec = raw as Partial<ArchiveIntentRecord>
+    if (
+      rec.schemaVersion !== STORAGE_SCHEMA_VERSION ||
+      typeof rec.archiveId !== 'string' ||
+      typeof rec.ruleId !== 'string' ||
+      typeof rec.recordId !== 'string' ||
+      typeof rec.dateIso !== 'string' ||
+      rec.accountId !== accountId ||
+      rec.folderId !== folderId ||
+      rec.uidValidity !== uidValidity ||
+      rec.uid !== uid
+    ) {
+      throw new StoreError('storage_corrupt', `Archive intent "${key}" failed identity validation`)
+    }
+    return rec as ArchiveIntentRecord
+  }
+
+  async saveArchiveIntent(intent: ArchiveIntentRecord): Promise<ArchiveIntentRecord> {
+    const key = formatArchiveIntentStorageKey(
+      intent.accountId,
+      intent.folderId,
+      intent.uidValidity,
+      intent.uid
+    )
+    const existingRaw = await this.storage.get(key)
+    if (existingRaw !== null && existingRaw !== undefined) {
+      this.parseVersionedObject(existingRaw, key)
+    }
+    this.parseVersionedObject(intent, key)
+    if (intent.schemaVersion !== STORAGE_SCHEMA_VERSION) {
+      throw new StoreError('schema_unsupported', `Archive intent uses unsupported schemaVersion`)
+    }
+    await this.storage.set(key, intent)
+    return intent
   }
 
   private async loadProcessedIndexUnsafe(
@@ -847,10 +938,20 @@ export class RouterStore {
         checked.errors
       )
     }
+    if (
+      checked.value.accountId !== accountId ||
+      checked.value.folderId !== folderId ||
+      checked.value.uidValidity !== uidValidity
+    ) {
+      throw new StoreError('storage_corrupt', `Processed index "${indexKey}" identity mismatch`)
+    }
     return checked.value
   }
 
-  private async loadProcessedShardUnsafe(key: string): Promise<ProcessedShard | null> {
+  private async loadProcessedShardUnsafe(
+    key: string,
+    expected?: { accountId: string; folderId: string; uidValidity: number }
+  ): Promise<ProcessedShard | null> {
     const raw = await this.storage.get(key)
     if (raw === null || raw === undefined) return null
     this.parseVersionedObject(raw, key)
@@ -861,6 +962,14 @@ export class RouterStore {
         `Processed shard "${key}" is invalid: ${checked.errors.join('; ')}`,
         checked.errors
       )
+    }
+    if (
+      expected &&
+      (checked.value.accountId !== expected.accountId ||
+        checked.value.folderId !== expected.folderId ||
+        checked.value.uidValidity !== expected.uidValidity)
+    ) {
+      throw new StoreError('storage_corrupt', `Processed shard "${key}" identity mismatch`)
     }
     return checked.value
   }
@@ -874,7 +983,7 @@ export class RouterStore {
     const index = await this.loadProcessedIndexUnsafe(accountId, folderId, uidValidity)
     const match = index.ranges.find((r) => uid >= r.start && uid <= r.end)
     if (!match) return null
-    const shard = await this.loadProcessedShardUnsafe(match.key)
+    const shard = await this.loadProcessedShardUnsafe(match.key, { accountId, folderId, uidValidity })
     if (!shard) {
       throw new StoreError(
         'storage_corrupt',
@@ -932,7 +1041,11 @@ export class RouterStore {
       }
 
       const target = index.ranges[existingIdx]
-      const currentShard = await this.loadProcessedShardUnsafe(target.key)
+      const currentShard = await this.loadProcessedShardUnsafe(target.key, {
+        accountId,
+        folderId,
+        uidValidity
+      })
       if (!currentShard) {
         throw new StoreError(
           'storage_corrupt',
@@ -940,60 +1053,63 @@ export class RouterStore {
         )
       }
       const nextEntries = { ...currentShard.entries, [String(uid)]: entry }
+      const nowIso = this.nowIso()
       const candidate: ProcessedShard = {
         ...currentShard,
         entries: nextEntries,
-        updatedAt: this.nowIso()
+        updatedAt: nowIso
       }
       if (utf8ByteLength(candidate) <= this.maxShardBytes) {
         await this.storage.set(target.key, candidate)
         return
       }
 
-      // Split oversized shard in half without losing entries; write children before updating index.
-      if (target.start >= target.end) {
-        throw new StoreError(
-          'storage_limit',
-          `Processed shard for UID ${uid} cannot split further and exceeds maxShardBytes (${this.maxShardBytes})`
-        )
+      // Recursively split in memory until EVERY child shard satisfies maxShardBytes before writing.
+      const splitRecursively = (
+        rangeStart: number,
+        rangeEnd: number,
+        entries: Record<string, ProcessedShardEntry>
+      ): Array<{ start: number; end: number; key: string; shard: ProcessedShard }> => {
+        const key = formatProcessedShardKey(accountId, folderId, uidValidity, rangeStart, rangeEnd)
+        const shard: ProcessedShard = {
+          schemaVersion: STORAGE_SCHEMA_VERSION,
+          accountId,
+          folderId,
+          uidValidity,
+          rangeStart,
+          rangeEnd,
+          entries,
+          updatedAt: nowIso
+        }
+        if (utf8ByteLength(shard) <= this.maxShardBytes) {
+          return [{ start: rangeStart, end: rangeEnd, key, shard }]
+        }
+        if (rangeStart >= rangeEnd) {
+          throw new StoreError(
+            'storage_limit',
+            `Processed shard for UID ${rangeStart} cannot split further and exceeds maxShardBytes (${this.maxShardBytes})`
+          )
+        }
+        const mid = Math.floor((rangeStart + rangeEnd) / 2)
+        const leftEntries: Record<string, ProcessedShardEntry> = {}
+        const rightEntries: Record<string, ProcessedShardEntry> = {}
+        for (const [k, v] of Object.entries(entries)) {
+          if (Number(k) <= mid) leftEntries[k] = v
+          else rightEntries[k] = v
+        }
+        return [
+          ...splitRecursively(rangeStart, mid, leftEntries),
+          ...splitRecursively(mid + 1, rangeEnd, rightEntries)
+        ]
       }
-      const mid = Math.floor((target.start + target.end) / 2)
-      const leftEntries: Record<string, ProcessedShardEntry> = {}
-      const rightEntries: Record<string, ProcessedShardEntry> = {}
-      for (const [k, v] of Object.entries(nextEntries)) {
-        const numericUid = Number(k)
-        if (numericUid <= mid) leftEntries[k] = v
-        else rightEntries[k] = v
+
+      const splitShards = splitRecursively(target.start, target.end, nextEntries)
+      for (const piece of splitShards) {
+        await this.storage.set(piece.key, piece.shard)
       }
-      const leftKey = formatProcessedShardKey(accountId, folderId, uidValidity, target.start, mid)
-      const rightKey = formatProcessedShardKey(accountId, folderId, uidValidity, mid + 1, target.end)
-      const nowIso = this.nowIso()
-      const leftShard: ProcessedShard = {
-        schemaVersion: STORAGE_SCHEMA_VERSION,
-        accountId,
-        folderId,
-        uidValidity,
-        rangeStart: target.start,
-        rangeEnd: mid,
-        entries: leftEntries,
-        updatedAt: nowIso
-      }
-      const rightShard: ProcessedShard = {
-        schemaVersion: STORAGE_SCHEMA_VERSION,
-        accountId,
-        folderId,
-        uidValidity,
-        rangeStart: mid + 1,
-        rangeEnd: target.end,
-        entries: rightEntries,
-        updatedAt: nowIso
-      }
-      await this.storage.set(leftKey, leftShard)
-      await this.storage.set(rightKey, rightShard)
       const nextRanges = [
         ...index.ranges.slice(0, existingIdx),
-        { start: target.start, end: mid, key: leftKey },
-        { start: mid + 1, end: target.end, key: rightKey },
+        ...splitShards.map((p) => ({ start: p.start, end: p.end, key: p.key })),
         ...index.ranges.slice(existingIdx + 1)
       ]
       await this.storage.set(indexKey, {
@@ -1022,10 +1138,13 @@ export class RouterStore {
 
   async saveDispatchRecord(record: DispatchRecord): Promise<DispatchRecord> {
     return this.withRecordLock(record.id, async () => {
-      const checked = validateDispatchRecord({
-        ...record,
-        schemaVersion: STORAGE_SCHEMA_VERSION
-      })
+      const key = formatDispatchRecordKey(record.id)
+      const existingRaw = await this.storage.get(key)
+      if (existingRaw !== null && existingRaw !== undefined) {
+        this.parseVersionedObject(existingRaw, key)
+      }
+      this.parseVersionedObject(record, key)
+      const checked = validateDispatchRecord(record)
       if (!checked.ok) {
         throw new StoreError(
           'validation_failed',
@@ -1033,7 +1152,6 @@ export class RouterStore {
           checked.errors
         )
       }
-      const key = formatDispatchRecordKey(checked.value.id)
       await this.storage.set(key, checked.value)
       await this.upsertDispatchIndexEntry(checked.value)
       return checked.value
@@ -1045,15 +1163,16 @@ export class RouterStore {
     updater: (current: DispatchRecord) => DispatchRecord
   ): Promise<DispatchRecord> {
     return this.withRecordLock(recordId, async () => {
+      const key = formatDispatchRecordKey(recordId)
       const current = await this.getDispatchRecord(recordId)
       if (!current) {
         throw new StoreError('not_found', `Dispatch record "${recordId}" not found`)
       }
       const nextRaw = updater(current)
+      this.parseVersionedObject(nextRaw, key)
       const checked = validateDispatchRecord({
         ...nextRaw,
         id: recordId,
-        schemaVersion: STORAGE_SCHEMA_VERSION,
         updatedAt: this.nowIso()
       })
       if (!checked.ok) {
@@ -1063,7 +1182,7 @@ export class RouterStore {
           checked.errors
         )
       }
-      await this.storage.set(formatDispatchRecordKey(recordId), checked.value)
+      await this.storage.set(key, checked.value)
       await this.upsertDispatchIndexEntry(checked.value)
       return checked.value
     })
@@ -1181,31 +1300,52 @@ export class RouterStore {
   }
 
   /**
-   * Recover in-flight `sending` records after a crash by marking them `uncertain`
-   * so downstream targets are never blindly triggered twice.
+   * Recover in-flight `sending` records after a crash directly from primary record keys
+   * (never trusting a potentially stale index) and repair missing/outdated index entries.
    */
   async recoverInFlightRecords(): Promise<{ recoveredIds: string[]; migration: MigrationState }> {
-    const pages = await this.listDispatchIndexPageKeys()
-    const sendingIds: string[] = []
-    for (const pageNum of pages) {
-      const page = await this.loadDispatchIndexPageUnsafe(pageNum)
-      for (const entry of page.entries) {
-        if (entry.status === 'sending') sendingIds.push(entry.id)
+    const existingMigration = await this.storage.get(STORAGE_KEYS.migration)
+    if (existingMigration !== null && existingMigration !== undefined) {
+      this.parseVersionedObject(existingMigration, STORAGE_KEYS.migration)
+    }
+
+    const allKeys = await this.storage.keys()
+    const recordKeys = allKeys.filter(
+      (key) =>
+        key.startsWith(STORAGE_KEYS.dispatchPrefix) &&
+        !key.startsWith(STORAGE_KEYS.dispatchIndexPrefix)
+    )
+    const recoveredIds: string[] = []
+    for (const key of recordKeys) {
+      const raw = await this.storage.get(key)
+      if (raw === null || raw === undefined) continue
+      this.parseVersionedObject(raw, key)
+      const checked = validateDispatchRecord(raw)
+      if (!checked.ok) {
+        throw new StoreError(
+          'storage_corrupt',
+          `Dispatch record "${key}" is invalid during recovery: ${checked.errors.join('; ')}`,
+          checked.errors
+        )
+      }
+      let current = checked.value
+      if (current.status === 'sending') {
+        current = await this.updateDispatchRecord(current.id, (rec) => {
+          if (rec.status !== 'sending') return rec
+          return {
+            ...rec,
+            status: 'uncertain',
+            errorCode: 'dispatch_uncertain',
+            error: 'Interrupted while sending; manual verification required before re-dispatch.'
+          }
+        })
+        if (current.status === 'uncertain') recoveredIds.push(current.id)
+      } else {
+        // Repair index if the previous write crashed between record and index update.
+        await this.upsertDispatchIndexEntry(current)
       }
     }
-    const recoveredIds: string[] = []
-    for (const id of sendingIds) {
-      await this.updateDispatchRecord(id, (rec) => {
-        if (rec.status !== 'sending') return rec
-        recoveredIds.push(id)
-        return {
-          ...rec,
-          status: 'uncertain',
-          errorCode: 'dispatch_uncertain',
-          error: 'Interrupted while sending; manual verification required before re-dispatch.'
-        }
-      })
-    }
+
     const migration: MigrationState = {
       schemaVersion: STORAGE_SCHEMA_VERSION,
       lastRecoveredAt: this.nowIso(),

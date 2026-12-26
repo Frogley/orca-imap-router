@@ -17,17 +17,15 @@ import type { ParsedMail } from './mail/mime.ts'
 import type { ImapSessionClientLike } from './mail/session.ts'
 import type { OrcaCliClient } from './orca-cli.ts'
 import { compileRules, matchFirstRule, type RuleFullContent } from './rules.ts'
-import type { RouterStore } from './store.ts'
+import { formatArchiveIntentStorageKey, type ArchiveIntentRecord, type RouterStore } from './store.ts'
 import {
   DEFAULT_MAX_PROCESSED_KEYS,
-  STORAGE_KEYS,
   STORAGE_SCHEMA_VERSION,
   type ArchiveProfile,
   type CursorState,
   type DispatchRecord,
   type FolderConfig,
   type MailMetaV1,
-  type MarkAsReadStatus,
   type ProcessedShardEntry,
   type RouterConfig,
   type RoutingRule,
@@ -68,16 +66,7 @@ export interface SyncImapClientLike extends ImapSessionClientLike {
   ): Promise<ImapMarkAsSeenResult>
 }
 
-export type ArchiveIntent = {
-  archiveId: string
-  ruleId: string
-  recordId: string
-  accountId: string
-  folderId: string
-  uidValidity: number
-  uid: number
-  createdAt: string
-}
+export type ArchiveIntent = ArchiveIntentRecord
 
 export type ArchiveIntentPort = {
   get(key: string): Promise<ArchiveIntent | null>
@@ -90,7 +79,7 @@ export function formatArchiveIntentKey(
   uidValidity: number,
   uid: number
 ): string {
-  return `${STORAGE_KEYS.processedPrefix}${accountId}.${folderId}.${uidValidity}.intent.${uid}`
+  return formatArchiveIntentStorageKey(accountId, folderId, uidValidity, uid)
 }
 
 export function createStorageArchiveIntentPort(storage: StoragePort): ArchiveIntentPort {
@@ -100,9 +89,15 @@ export function createStorageArchiveIntentPort(storage: StoragePort): ArchiveInt
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
       const candidate = raw as Partial<ArchiveIntent>
       if (
+        candidate.schemaVersion === STORAGE_SCHEMA_VERSION &&
         typeof candidate.archiveId === 'string' &&
         typeof candidate.ruleId === 'string' &&
-        typeof candidate.recordId === 'string'
+        typeof candidate.recordId === 'string' &&
+        typeof candidate.dateIso === 'string' &&
+        typeof candidate.accountId === 'string' &&
+        typeof candidate.folderId === 'string' &&
+        typeof candidate.uidValidity === 'number' &&
+        typeof candidate.uid === 'number'
       ) {
         return candidate as ArchiveIntent
       }
@@ -240,6 +235,7 @@ type MessageOutcome =
   | { kind: 'no_match' }
   | { kind: 'skipped_duplicate' }
   | { kind: 'skipped_other_rule' }
+  | { kind: 'uidvalidity_changed'; observedUidValidity: number }
   | {
       kind: 'completed'
       matched: boolean
@@ -293,22 +289,12 @@ async function maybeMarkAsSeenAfterDispatch(input: {
   record: DispatchRecord
   truncated: boolean
   deps: SyncDeps
+  signal?: AbortSignal
 }): Promise<{ record: DispatchRecord; usedSelect: boolean; warning?: string }> {
-  const { client, folderName, uid, uidValidity, rule, truncated, deps } = input
+  const { client, folderName, uid, uidValidity, rule, truncated, deps, signal } = input
   let current = input.record
 
-  if (!rule.markAsRead) {
-    if (current.markAsReadStatus !== 'not_requested') {
-      current = await deps.store.updateDispatchRecord(current.id, (cur) => ({
-        ...cur,
-        markAsReadStatus: 'not_requested',
-        markAsReadError: null
-      }))
-    }
-    return { record: current, usedSelect: false }
-  }
-
-  // O3: truncated archives always stay unread by default even when dispatch succeeds.
+  // O3: truncated archives always stay unread with explicit skipped reason regardless of markAsRead toggle.
   if (truncated) {
     current = await deps.store.updateDispatchRecord(current.id, (cur) => ({
       ...cur,
@@ -322,11 +308,31 @@ async function maybeMarkAsSeenAfterDispatch(input: {
     }
   }
 
+  if (!rule.markAsRead) {
+    if (current.markAsReadStatus !== 'not_requested') {
+      current = await deps.store.updateDispatchRecord(current.id, (cur) => ({
+        ...cur,
+        markAsReadStatus: 'not_requested',
+        markAsReadError: null
+      }))
+    }
+    return { record: current, usedSelect: false }
+  }
+
   if (current.status !== 'accepted') {
     current = await deps.store.updateDispatchRecord(current.id, (cur) => ({
       ...cur,
       markAsReadStatus: 'skipped',
       markAsReadError: `Dispatch status is "${cur.status}"; keeping message unread`
+    }))
+    return { record: current, usedSelect: false }
+  }
+
+  if (deps.isStale?.() || signal?.aborted) {
+    current = await deps.store.updateDispatchRecord(current.id, (cur) => ({
+      ...cur,
+      markAsReadStatus: 'skipped',
+      markAsReadError: 'Lifecycle aborted before setting \\Seen'
     }))
     return { record: current, usedSelect: false }
   }
@@ -358,22 +364,58 @@ function getProfileMap(config: RouterConfig): Map<string, ArchiveProfile> {
   return new Map(config.archiveProfiles.map((p) => [p.id, p]))
 }
 
-function computeEffectiveFetchLimit(
+async function loadIntentDurable(
+  deps: SyncDeps,
   accountId: string,
   folderId: string,
-  rules: readonly RoutingRule[],
-  profileMap: ReadonlyMap<string, ArchiveProfile>
-): number {
-  let maxBytes = 0
-  for (const rule of rules) {
-    if (!rule.enabled || rule.accountId !== accountId) continue
-    if (rule.folderIds.length > 0 && !rule.folderIds.includes(folderId)) continue
-    const profile = profileMap.get(rule.archiveProfileId)
-    if (profile && profile.maxMessageBytes > maxBytes) {
-      maxBytes = profile.maxMessageBytes
+  uidValidity: number,
+  uid: number
+): Promise<ArchiveIntent | null> {
+  if (deps.intents) {
+    const key = formatArchiveIntentKey(accountId, folderId, uidValidity, uid)
+    const hit = await deps.intents.get(key)
+    if (
+      hit &&
+      hit.accountId === accountId &&
+      hit.folderId === folderId &&
+      hit.uidValidity === uidValidity &&
+      hit.uid === uid
+    ) {
+      return hit
     }
+    return null
   }
-  return maxBytes > 0 ? maxBytes : 32 * 1024 * 1024
+  return deps.store.getArchiveIntent(accountId, folderId, uidValidity, uid)
+}
+
+async function saveIntentDurable(deps: SyncDeps, intent: ArchiveIntent): Promise<void> {
+  if (deps.intents) {
+    const key = formatArchiveIntentKey(
+      intent.accountId,
+      intent.folderId,
+      intent.uidValidity,
+      intent.uid
+    )
+    await deps.intents.set(key, intent)
+    return
+  }
+  await deps.store.saveArchiveIntent(intent)
+}
+
+async function verifyReExaminedUidValidity(
+  client: SyncImapClientLike,
+  folderName: string,
+  expectedUidValidity: number
+): Promise<{ ok: true } | { ok: false; observedUidValidity: number }> {
+  const reExamined = await client.examine(folderName)
+  if (
+    !Number.isSafeInteger(reExamined.uidValidity) ||
+    reExamined.uidValidity <= 0 ||
+    reExamined.uidValidity !== expectedUidValidity
+  ) {
+    return { ok: false, observedUidValidity: reExamined.uidValidity }
+  }
+  return { ok: true }
 }
 
 /**
@@ -436,6 +478,13 @@ export async function processSingleMessage(input: {
           return { kind: 'skipped_duplicate' }
         }
         if (existingRecord.status === 'pending') {
+          // O2: Do not resume a pending record belonging to another rule during targeted backfill.
+          if (targetRuleId && existingRecord.ruleId !== targetRuleId) {
+            return { kind: 'skipped_other_rule' }
+          }
+          if (deps.isStale?.() || signal?.aborted) {
+            return { kind: 'incomplete', error: 'aborted_before_dispatch', warnings }
+          }
           const rule = ruleMap.get(existingRecord.ruleId)
           const profile = rule ? profileMap.get(rule.archiveProfileId) : undefined
           if (profile && rule && existingRecord.targetSnapshot) {
@@ -453,7 +502,9 @@ export async function processSingleMessage(input: {
                 meta: bundle.meta,
                 ruleId: rule.id,
                 target: existingRecord.targetSnapshot,
-                existingRecordId: existingRecord.id
+                existingRecordId: existingRecord.id,
+                signal,
+                isStale: deps.isStale
               },
               { store: deps.store, cli: deps.cli, notify: deps.notify, now: deps.now, idGenerator: deps.idGenerator }
             )
@@ -465,13 +516,11 @@ export async function processSingleMessage(input: {
               rule,
               record,
               truncated: bundle.meta.truncated,
-              deps
+              deps,
+              signal
             })
             record = seenOut.record
             if (seenOut.warning) warnings.push(seenOut.warning)
-            if (seenOut.usedSelect) {
-              await client.examine(folder.name)
-            }
             await persistProcessedSnapshot(
               deps.store,
               accountId,
@@ -481,6 +530,12 @@ export async function processSingleMessage(input: {
               record,
               new Date(nowFn()).toISOString()
             )
+            if (seenOut.usedSelect) {
+              const checkUv = await verifyReExaminedUidValidity(client, folder.name, uidValidity)
+              if (!checkUv.ok) {
+                return { kind: 'uidvalidity_changed', observedUidValidity: checkUv.observedUidValidity }
+              }
+            }
             return {
               kind: 'completed',
               matched: true,
@@ -498,12 +553,6 @@ export async function processSingleMessage(input: {
 
     // 2. Two-stage exclusive rule evaluation over ALL enabled rules (O1 & O2).
     const compiled = compileRules(config.rules, { regexFlags: deps.regexFlags ?? 'i' })
-    const maxMessageLimit = computeEffectiveFetchLimit(
-      accountId,
-      folder.id,
-      config.rules,
-      profileMap
-    )
     const oversizedBodyBudget =
       deps.oversizedBodyBudgetBytes ?? DEFAULT_OVERSIZED_BODY_BUDGET_BYTES
 
@@ -511,12 +560,14 @@ export async function processSingleMessage(input: {
     let oversizedReason: string | null = null
     let loadErrorCode: string | null = null
 
-    const loadContentOnce = async (): Promise<RuleFullContent | null> => {
-      if (summary.sizeBytes !== null && summary.sizeBytes > maxMessageLimit) {
+    const loadContentOnce = async (evaluatingRule: RoutingRule): Promise<RuleFullContent | null> => {
+      const ruleProfile = profileMap.get(evaluatingRule.archiveProfileId)
+      const ruleLimit = ruleProfile ? ruleProfile.maxMessageBytes : 32 * 1024 * 1024
+      if (summary.sizeBytes !== null && summary.sizeBytes > ruleLimit) {
         fetchedOversized = true
-        oversizedReason = `Message size ${summary.sizeBytes} bytes exceeded configured limit ${maxMessageLimit} bytes`
+        oversizedReason = `Message size ${summary.sizeBytes} bytes exceeded configured limit ${ruleLimit} bytes`
         const bodyRes = await client.fetchMessageBodyParts(summary.uid, summary.parts, {
-          maxBytes: Math.min(maxMessageLimit, oversizedBodyBudget),
+          maxBytes: Math.min(ruleLimit, oversizedBodyBudget),
           signal
         })
         return {
@@ -528,13 +579,13 @@ export async function processSingleMessage(input: {
       }
       try {
         const parsedMail = await client.fetchFullMessage(summary.uid, {
-          maxBytes: maxMessageLimit,
+          maxBytes: ruleLimit,
           signal
         })
         if (!parsedMail) return null
         return {
           parsedMail,
-          bodyTruncated: false,
+          bodyTruncated: !parsedMail.complete,
           attachmentsComplete: parsedMail.complete,
           warnings: parsedMail.warnings
         }
@@ -586,7 +637,7 @@ export async function processSingleMessage(input: {
     // 3. Ensure content is loaded for archiving according to the matched rule's ArchiveProfile.
     let parsedMail: ParsedMail | null = matchResult.loadedContent?.parsedMail ?? null
     let truncated = fetchedOversized
-    let truncationReason = oversizedReason
+    let truncationReason: string | null = oversizedReason
     let contentWarnings: string[] = [...(matchResult.loadedContent?.warnings ?? [])]
 
     const oversizedForProfile =
@@ -626,22 +677,32 @@ export async function processSingleMessage(input: {
       }
     }
 
+    // Propagate incomplete MIME parsing (e.g. >64 attachments, depth limit, missing closing boundary) as truncated + O3.
+    if (parsedMail && !parsedMail.complete && !truncated) {
+      truncated = true
+      truncationReason =
+        parsedMail.warnings.length > 0
+          ? `MIME parsing incomplete: ${parsedMail.warnings.join('; ')}`
+          : 'MIME parsing incomplete; archive may be missing parts'
+    }
+
     if (deps.isStale?.() || signal?.aborted) {
       return { kind: 'incomplete', error: 'aborted_before_archive', warnings }
     }
 
-    // 4. Persist archive intent before writing files.
+    // 4. Always persist archive intent durably with fixed timestamp before writing archive files.
     const archiveId = computeArchiveId({
       accountId,
       folderId: folder.id,
       uidValidity,
       uid: summary.uid
     })
-    const intentKey = formatArchiveIntentKey(accountId, folder.id, uidValidity, summary.uid)
-    const existingIntent = deps.intents ? await deps.intents.get(intentKey) : null
+    const existingIntent = await loadIntentDurable(deps, accountId, folder.id, uidValidity, summary.uid)
     const recordId = existingIntent?.recordId ?? idGen()
-    if (deps.intents && !existingIntent) {
-      await deps.intents.set(intentKey, {
+    const intentDateIso = existingIntent?.dateIso ?? new Date(nowFn()).toISOString()
+    if (!existingIntent) {
+      await saveIntentDurable(deps, {
+        schemaVersion: STORAGE_SCHEMA_VERSION,
         archiveId,
         ruleId: matchedRule.id,
         recordId,
@@ -649,11 +710,12 @@ export async function processSingleMessage(input: {
         folderId: folder.id,
         uidValidity,
         uid: summary.uid,
-        createdAt: new Date(nowFn()).toISOString()
+        dateIso: intentDateIso,
+        createdAt: intentDateIso
       })
     }
 
-    // 5. Atomically archive message (reuses an already committed bundle matching archiveId/source).
+    // 5. Atomically archive message using fixed intent date (reuses verified bundle on recovery).
     const archived = await archiveMessage({
       profile,
       source: {
@@ -669,7 +731,7 @@ export async function processSingleMessage(input: {
       truncated,
       truncationReason,
       warnings: [...warnings, ...contentWarnings],
-      now: () => new Date(nowFn())
+      now: () => new Date(intentDateIso)
     })
 
     // Check whether an interrupted dispatch record already exists for this intent.
@@ -696,7 +758,7 @@ export async function processSingleMessage(input: {
     }
 
     // Persist pending record + processed shard index entry BEFORE invoking downstream dispatch.
-    let pendingMeta: MailMetaV1 = archived.meta
+    const pendingMeta: MailMetaV1 = archived.meta
     if (!priorRecord) {
       const pendingRecord: DispatchRecord = {
         schemaVersion: STORAGE_SCHEMA_VERSION,
@@ -708,8 +770,14 @@ export async function processSingleMessage(input: {
         targetId: matchedRule.target.id,
         targetKind: matchedRule.target.kind,
         status: 'pending',
-        markAsReadStatus: matchedRule.markAsRead ? 'skipped' : 'not_requested',
-        markAsReadError: null,
+        markAsReadStatus: pendingMeta.truncated
+          ? 'skipped'
+          : matchedRule.markAsRead
+            ? 'skipped'
+            : 'not_requested',
+        markAsReadError: pendingMeta.truncated
+          ? 'Truncated archive kept unread by default (O3)'
+          : null,
         error: null,
         createdAt: new Date(nowFn()).toISOString(),
         updatedAt: new Date(nowFn()).toISOString(),
@@ -735,6 +803,21 @@ export async function processSingleMessage(input: {
         pendingRecord,
         new Date(nowFn()).toISOString()
       )
+    } else {
+      // Recover missing shard index entry before invoking dispatch.
+      await persistProcessedSnapshot(
+        deps.store,
+        accountId,
+        folder.id,
+        uidValidity,
+        summary.uid,
+        priorRecord,
+        new Date(nowFn()).toISOString()
+      )
+    }
+
+    if (deps.isStale?.() || signal?.aborted) {
+      return { kind: 'incomplete', error: 'aborted_before_dispatch', warnings }
     }
 
     // 6. Execute dispatch state machine (pending -> sending -> accepted/failed/uncertain/skipped).
@@ -747,7 +830,13 @@ export async function processSingleMessage(input: {
         ruleId: matchedRule.id,
         target: matchedRule.target,
         existingRecordId: recordId,
-        initialMarkAsReadStatus: matchedRule.markAsRead ? 'skipped' : 'not_requested'
+        initialMarkAsReadStatus: pendingMeta.truncated
+          ? 'skipped'
+          : matchedRule.markAsRead
+            ? 'skipped'
+            : 'not_requested',
+        signal,
+        isStale: deps.isStale
       },
       {
         store: deps.store,
@@ -758,7 +847,7 @@ export async function processSingleMessage(input: {
       }
     )
 
-    // 7. Optional rule-level markAsSeen (never rolls back archive or dispatch on failure; O3 keeps truncated unread).
+    // 7. Optional rule-level markAsSeen (O3 keeps truncated unread; failure never rolls back).
     const seenOut = await maybeMarkAsSeenAfterDispatch({
       client,
       folderName: folder.name,
@@ -767,13 +856,11 @@ export async function processSingleMessage(input: {
       rule: matchedRule,
       record,
       truncated: pendingMeta.truncated,
-      deps
+      deps,
+      signal
     })
     record = seenOut.record
     if (seenOut.warning) warnings.push(seenOut.warning)
-    if (seenOut.usedSelect) {
-      await client.examine(folder.name)
-    }
 
     // 8. Persist final processed index snapshot.
     await persistProcessedSnapshot(
@@ -785,6 +872,13 @@ export async function processSingleMessage(input: {
       record,
       new Date(nowFn()).toISOString()
     )
+
+    if (seenOut.usedSelect) {
+      const checkUv = await verifyReExaminedUidValidity(client, folder.name, uidValidity)
+      if (!checkUv.ok) {
+        return { kind: 'uidvalidity_changed', observedUidValidity: checkUv.observedUidValidity }
+      }
+    }
 
     return {
       kind: 'completed',
@@ -1042,6 +1136,41 @@ export async function syncFolder(input: {
       continue
     }
 
+    if (outcome.kind === 'uidvalidity_changed') {
+      warnings.push(
+        `uidvalidity_changed_mid_batch: ${examine.uidValidity} -> ${outcome.observedUidValidity}; aborted remaining batch`
+      )
+      if (!deps.isStale?.() && (contiguousLastUid !== previousLastUid || hotKeys.length !== cursor.processedKeys.length)) {
+        await deps.store.saveCursor({
+          ...cursor,
+          lastUid: contiguousLastUid,
+          processedKeys: hotKeys,
+          updatedAt: new Date(nowFn()).toISOString()
+        })
+      }
+      return {
+        status: 'incomplete',
+        accountId,
+        folderId: folder.id,
+        uidValidity: examine.uidValidity,
+        initializedNow: false,
+        uidValidityChanged: true,
+        previousLastUid,
+        nextLastUid: contiguousLastUid,
+        scannedCount: uids.length,
+        matchedCount,
+        archivedCount,
+        reusedArchiveCount,
+        dispatchedCount,
+        skippedDuplicateCount,
+        noMatchCount,
+        failedCount: failedCount + 1,
+        firstBlockedUid: firstBlockedUid ?? uid,
+        warnings,
+        error: `UIDVALIDITY changed mid-batch (${examine.uidValidity} -> ${outcome.observedUidValidity})`
+      }
+    }
+
     if (outcome.kind === 'incomplete') {
       warnings.push(...outcome.warnings)
       failedCount += 1
@@ -1256,6 +1385,26 @@ export async function backfillFolder(
         deps,
         signal
       })
+      if (outcome.kind === 'uidvalidity_changed') {
+        warnings.push(
+          `uidvalidity_changed_mid_backfill: ${examine.uidValidity} -> ${outcome.observedUidValidity}`
+        )
+        return {
+          status: 'incomplete',
+          accountId,
+          folderId: folder.id,
+          uidValidity: examine.uidValidity,
+          matchedDateCount: uids.length,
+          processedCount,
+          archivedCount,
+          skippedDuplicateCount,
+          skippedOtherRuleCount,
+          noMatchCount,
+          failedCount: failedCount + 1,
+          warnings,
+          error: `UIDVALIDITY changed during backfill (${examine.uidValidity} -> ${outcome.observedUidValidity})`
+        }
+      }
       processedCount += 1
       if (outcome.kind === 'no_match') {
         noMatchCount += 1

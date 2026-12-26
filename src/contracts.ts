@@ -674,7 +674,7 @@ export function validateCursorState(input: unknown): ValidationResult<CursorStat
   return { ok: true, value: input as unknown as CursorState }
 }
 
-const SAFE_STORAGE_KEY_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
+const SAFE_STORAGE_KEY_SEGMENT_RE = /^[A-Za-z0-9_-]+$/
 const MAX_PROMPT_TEMPLATE_CHARS = 32 * 1024
 
 export function isSafeStorageKeySegment(value: string): boolean {
@@ -1155,7 +1155,7 @@ export function requiresReauthorization(
   return (
     previous.host.trim().toLowerCase() !== next.host.trim().toLowerCase() ||
     previous.port !== next.port ||
-    previous.username.trim() !== next.username.trim() ||
+    previous.username !== next.username ||
     previous.tlsMode !== next.tlsMode ||
     previous.preset !== next.preset
   )

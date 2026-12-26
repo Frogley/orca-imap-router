@@ -139,6 +139,8 @@ test('fetches bounded text body parts for oversized messages and falls back to t
           reply(`* 1 FETCH (UID 42 BODY[1.1]<0> {${b64Body.length}}\r\n`)
           reply(b64Body)
           reply(`)\r\n${tag} OK FETCH\r\n`)
+        } else if (line.includes('BODY.PEEK[9.9]<0.')) {
+          reply(`${tag} OK FETCH\r\n`)
         } else if (line.includes('BODY.PEEK[]<0.')) {
           reply(`* 1 FETCH (UID 43 BODY[]<0> {${rawPrefix.length}}\r\n`)
           reply(rawPrefix)
@@ -200,5 +202,82 @@ test('fetches bounded text body parts for oversized messages and falls back to t
   const okMark = await client.markAsSeen('INBOX', 42, 88)
   assert.equal(okMark.marked, true)
 
+  // M07: missing body part must mark bodyTruncated=true with explicit warning.
+  const missingPartRes = await client.fetchMessageBodyParts(
+    42,
+    [
+      {
+        partId: '1.1',
+        contentType: 'text/plain',
+        disposition: null,
+        filename: null,
+        sizeBytes: 999,
+        contentId: null,
+        charset: 'UTF-8',
+        encoding: 'base64'
+      },
+      {
+        partId: '9.9',
+        contentType: 'text/html',
+        disposition: null,
+        filename: null,
+        sizeBytes: 50,
+        contentId: null,
+        charset: 'UTF-8',
+        encoding: '7bit'
+      }
+    ],
+    { maxBytes: 4096 }
+  )
+  assert.equal(missingPartRes.bodyTruncated, true)
+  assert.ok(missingPartRes.warnings.some((w) => w.startsWith('body_part_short_read_1.1')))
+  assert.ok(missingPartRes.warnings.some((w) => w.startsWith('body_part_missing_9.9')))
+
+  await client.close()
+})
+
+test('wakeSignal arriving before +idling continuation waits for continuation, sends DONE, and keeps connection alive', async () => {
+  let idleTag = ''
+  let sawDone = false
+  let destroyed = false
+  const client = new ImapClient({
+    host: '127.0.0.1',
+    port: 143,
+    tlsMode: 'plain',
+    allowInsecurePlain: true,
+    transportFactory: async () => {
+      const { stream } = createScriptedDuplex((tag, line, reply) => {
+        if (line.includes(' LOGIN ')) reply(`${tag} OK LOGIN\r\n`)
+        else if (line.endsWith(' CAPABILITY')) reply(`* CAPABILITY IMAP4rev1 IDLE\r\n${tag} OK CAP\r\n`)
+        else if (line.endsWith(' IDLE')) {
+          idleTag = tag
+          setTimeout(() => reply('+ idling\r\n'), 30)
+        } else if (line === 'DONE') {
+          sawDone = true
+          reply(`${idleTag} OK IDLE done\r\n`)
+        } else if (line.endsWith(' NOOP') || line.includes(' EXAMINE ')) {
+          reply(`* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n${tag} OK EXAMINE\r\n`)
+        } else if (line.endsWith(' LOGOUT')) {
+          reply(`${tag} OK LOGOUT\r\n`)
+        }
+      })
+      stream.on('close', () => {
+        destroyed = true
+      })
+      return stream
+    }
+  })
+
+  await client.connect()
+  await client.login('u@example.invalid', 'pw', false)
+  const shutdown = new AbortController()
+  const wake = new AbortController()
+  setTimeout(() => wake.abort(), 5)
+  const res = await client.idle(shutdown.signal, 2000, wake.signal)
+  assert.equal(res, 'aborted')
+  assert.equal(sawDone, true)
+  assert.equal(destroyed, false)
+  const ex = await client.examine('INBOX')
+  assert.equal(ex.uidValidity, 1)
   await client.close()
 })

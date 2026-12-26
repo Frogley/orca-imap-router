@@ -211,24 +211,78 @@ async function ensureRootDirectorySafe(rootDirectory: string): Promise<string> {
     )
   }
   const resolvedRoot = path.resolve(rootDirectory)
-  try {
-    const st = await fs.lstat(resolvedRoot)
-    if (st.isSymbolicLink()) {
-      throw new ArchiveError('symlink_escape', 'Archive rootDirectory must not be a symlink')
-    }
-    if (!st.isDirectory()) {
-      throw new ArchiveError('invalid_profile', 'Archive rootDirectory exists and is not a directory')
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      await fs.mkdir(resolvedRoot, { recursive: true })
-    } else if (err instanceof ArchiveError) {
-      throw err
-    } else {
+  const parsed = path.parse(resolvedRoot)
+  const relFromFsRoot = resolvedRoot.slice(parsed.root.length)
+  const segments = relFromFsRoot.split(path.sep).filter(Boolean)
+
+  // Walk every ancestor from filesystem root and reject any symlink component.
+  let current = parsed.root
+  for (const seg of segments) {
+    current = path.join(current, seg)
+    try {
+      const st = await fs.lstat(current)
+      if (st.isSymbolicLink()) {
+        throw new ArchiveError(
+          'symlink_escape',
+          `Archive rootDirectory traverses symlink component "${seg}"`
+        )
+      }
+      if (!st.isDirectory()) {
+        throw new ArchiveError(
+          'invalid_profile',
+          `Archive rootDirectory component "${seg}" is not a directory`
+        )
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        await fs.mkdir(resolvedRoot, { recursive: true })
+        break
+      }
+      if (err instanceof ArchiveError) throw err
       throw new ArchiveError('io_failed', err instanceof Error ? err.message : String(err))
     }
   }
   return fs.realpath(resolvedRoot)
+}
+
+async function verifyBundleContents(
+  realRoot: string,
+  archiveDir: string,
+  meta: MailMetaV1
+): Promise<void> {
+  const verifyFile = async (
+    rel: string | null,
+    expected?: { sizeBytes: number; sha256: string }
+  ) => {
+    if (!rel) return
+    if (!isSafeRelativePath(rel)) {
+      throw new ArchiveError('path_escape', `Unsafe relative path in mail-meta.json: ${rel}`)
+    }
+    const abs = path.join(archiveDir, ...rel.split('/'))
+    await assertNoSymlinkInside(realRoot, abs)
+    const st = await fs.lstat(abs).catch(() => null)
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      throw new ArchiveError('archive_corrupt', `Referenced archive file missing or invalid: ${rel}`)
+    }
+    if (expected) {
+      if (st.size !== expected.sizeBytes) {
+        throw new ArchiveError('archive_corrupt', `Archive file size mismatch: ${rel}`)
+      }
+      const bytes = await fs.readFile(abs)
+      if (sha256Hex(bytes) !== expected.sha256) {
+        throw new ArchiveError('archive_corrupt', `Archive file SHA-256 mismatch: ${rel}`)
+      }
+    }
+  }
+
+  await verifyFile(meta.body.plainTextPath)
+  await verifyFile(meta.body.htmlPath)
+  for (const att of meta.attachments) {
+    await verifyFile(att.relativePath, { sizeBytes: att.sizeBytes, sha256: att.sha256 })
+  }
+  for (const inl of meta.inlineParts) {
+    await verifyFile(inl.relativePath, { sizeBytes: inl.sizeBytes, sha256: inl.sha256 })
+  }
 }
 
 async function assertNoSymlinkInside(realRoot: string, targetPath: string): Promise<string> {
@@ -327,6 +381,15 @@ async function tryLoadExistingBundle(
       existing.source.uid === expectedSource.uid
     if (!sameSource) {
       return { state: 'corrupt', reason: 'Existing archiveId matches but source metadata differs' }
+    }
+    // Reuse only after full integrity verification (bodies, attachments, sizes, SHA-256, no symlinks).
+    try {
+      await verifyBundleContents(realRoot, candidateDir, existing)
+    } catch (err) {
+      return {
+        state: 'corrupt',
+        reason: err instanceof Error ? err.message : 'Existing archive integrity check failed'
+      }
     }
     return { state: 'reuse', meta: existing, metaPath }
   }
@@ -619,9 +682,14 @@ export async function archiveMessage(input: ArchiveMessageInput): Promise<Archiv
   if (hooks?.beforeWriteMeta) await hooks.beforeWriteMeta(tmpMetaPath)
   await writeFileExclusiveSynced(tmpMetaPath, serializedMeta)
 
-  // Re-verify parent & target safety immediately prior to atomic rename.
-  await assertNoSymlinkInside(realRoot, finalDir)
+  // Re-verify root, parent, and target safety immediately before rename and after all async hooks.
   if (hooks?.beforeRename) await hooks.beforeRename(tmpDir, finalDir)
+  const freshRealRoot = await ensureRootDirectorySafe(profile.rootDirectory)
+  if (freshRealRoot !== realRoot) {
+    throw new ArchiveError('symlink_escape', 'Archive rootDirectory changed during commit')
+  }
+  await assertNoSymlinkInside(freshRealRoot, finalParent)
+  await assertNoSymlinkInside(freshRealRoot, finalDir)
 
   try {
     await fs.rename(tmpDir, finalDir)
@@ -720,23 +788,7 @@ export async function readArchiveBundle(input: {
     }
   }
 
-  const verifyRelativeFile = async (rel: string | null) => {
-    if (!rel) return
-    if (!isSafeRelativePath(rel)) {
-      throw new ArchiveError('path_escape', `Unsafe relative path in mail-meta.json: ${rel}`)
-    }
-    const abs = path.join(resolvedDir, ...rel.split('/'))
-    await assertNoSymlinkInside(realRoot, abs)
-    const st = await fs.lstat(abs).catch(() => null)
-    if (!st || st.isSymbolicLink() || !st.isFile()) {
-      throw new ArchiveError('archive_corrupt', `Referenced archive file missing or invalid: ${rel}`)
-    }
-  }
-
-  await verifyRelativeFile(meta.body.plainTextPath)
-  await verifyRelativeFile(meta.body.htmlPath)
-  for (const att of meta.attachments) await verifyRelativeFile(att.relativePath)
-  for (const inl of meta.inlineParts) await verifyRelativeFile(inl.relativePath)
+  await verifyBundleContents(realRoot, resolvedDir, meta)
 
   return { archiveDir: resolvedDir, metaPath: resolvedMeta, meta }
 }

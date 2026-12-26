@@ -49,6 +49,7 @@ function createStore() {
   return new RouterStore({
     storage,
     secrets,
+    getSecretProtection: async () => 'os-keyring',
     now: () => Date.parse('2026-12-26T01:00:00.000Z')
   })
 }
@@ -260,4 +261,33 @@ test('redispatches strictly from local mail-meta.json without altering original 
   assert.equal(replayed.status, 'accepted')
   assert.equal(handoffs[2].retryRequestId, 'cli-req-99')
   assert.equal(await fs.readFile(archived.metaPath, 'utf8'), originalMetaBytes)
+
+  // M16: refusing duplicate dispatch for an already accepted record.
+  await assert.rejects(
+    () =>
+      dispatchArchive(
+        {
+          archiveId: archived.archiveId,
+          archiveDir: archived.archiveDir,
+          metaPath: archived.metaPath,
+          meta: archived.meta,
+          ruleId: 'rule-1',
+          target: { id: 't-bot', kind: 'bot', botName: 'helper', chatMode: 'new', promptTemplate: DEFAULT_PROMPT_TEMPLATE },
+          existingRecordId: replayed.id
+        },
+        { store, cli }
+      ),
+    /refusing duplicate dispatch/
+  )
+
+  // M16: refusing redispatch on an in-flight `pending` or `sending` record.
+  await store.saveDispatchRecord({
+    ...first,
+    id: 'rec-in-flight',
+    status: 'sending'
+  })
+  await assert.rejects(
+    () => redispatchArchive({ recordId: 'rec-in-flight', archiveRoot: root }, { store, cli }),
+    /in-flight/
+  )
 })

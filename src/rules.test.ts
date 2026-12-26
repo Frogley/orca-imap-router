@@ -250,4 +250,64 @@ test('returns incomplete instead of falling through when regex budget is exceede
   if (truncRes.outcome === 'incomplete') {
     assert.equal(truncRes.rule.id, 'rule-body')
   }
+
+  // M02: truncated subject ending in `END` must NOT falsely match `END$`.
+  const endRule = makeRule({
+    id: 'rule-end',
+    priority: 1,
+    conditions: [{ field: 'subject', operator: 'regex', value: 'END$' }]
+  })
+  const truncatedEnd = await matchFirstRule({
+    compiled: compileRules([endRule, fallback]),
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    summary: makeSummary({ subject: `${'x'.repeat(4093)}END-more` })
+  })
+  assert.equal(truncatedEnd.outcome, 'incomplete')
+
+  // M03: async IMAP fetch delay >100ms must NOT consume the regex matching time budget.
+  let fakeNow = 1000
+  const slowFetchRes = await matchFirstRule({
+    compiled: compileRules([
+      makeRule({
+        id: 'rule-slow-ok',
+        priority: 1,
+        conditions: [{ field: 'body', operator: 'regex', value: 'ok' }]
+      })
+    ]),
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    summary: makeSummary(),
+    now: () => fakeNow,
+    loadFullContent: async () => {
+      fakeNow += 250
+      return { parsedMail: makeParsed('all ok') }
+    }
+  })
+  assert.equal(slowFetchRes.outcome, 'matched')
+
+  // M04: unnamed application/octet-stream without disposition counts as an attachment in summary too.
+  const octRes = evaluateSummary(
+    compileRules([
+      makeRule({
+        id: 'rule-has-att',
+        priority: 1,
+        conditions: [{ field: 'hasAttachment', operator: 'equals', value: true }]
+      })
+    ]).rules[0],
+    makeSummary({
+      structureStatus: 'available',
+      parts: [
+        {
+          partId: '2',
+          contentType: 'application/octet-stream',
+          disposition: null,
+          filename: null,
+          sizeBytes: 12,
+          contentId: null
+        }
+      ]
+    })
+  )
+  assert.equal(octRes.decision, 'matched')
 })

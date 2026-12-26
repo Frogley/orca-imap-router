@@ -5,6 +5,7 @@ import {
   StoreError,
   computeRuleConfirmationDigest,
   formatCursorKey,
+  formatDispatchIndexPageKey,
   formatProcessedIndexKey
 } from './store.ts'
 import {
@@ -376,4 +377,141 @@ test('recovers interrupted sending dispatch records to uncertain and paginates i
   const page = await store.listDispatchRecords({ status: 'uncertain', limit: 10 })
   assert.equal(page.total, 1)
   assert.equal(page.items[0].id, 'rec-sending')
+})
+
+test('fails closed without protection adapter, enforces shard byte limits, compensates secret set errors, and recovers without index', async () => {
+  const storageMap = new Map<string, unknown>()
+  const secretMap = new Map<string, string>()
+  let failIndexWrite = false
+  let throwAfterSecretSet = false
+
+  const storage: StoragePort = {
+    async get(key) {
+      return storageMap.has(key) ? structuredClone(storageMap.get(key)) : null
+    },
+    async set(key, value) {
+      if (failIndexWrite && key === formatDispatchIndexPageKey(0)) {
+        throw new Error('Injected index write failure')
+      }
+      storageMap.set(key, structuredClone(value))
+    },
+    async keys() {
+      return Array.from(storageMap.keys())
+    }
+  }
+  const secrets: SecretsPort = {
+    async get(key) {
+      return secretMap.get(key) ?? null
+    },
+    async set(key, value) {
+      secretMap.set(key, value)
+      if (throwAfterSecretSet) throw new Error('ack lost after secret persisted')
+    },
+    async delete(key) {
+      secretMap.delete(key)
+    }
+  }
+
+  // B02: omitting getSecretProtection must fail closed.
+  const storeNoProtection = new RouterStore({ storage, secrets })
+  await assert.rejects(
+    () =>
+      storeNoProtection.saveAccount({
+        expectedRevision: 0,
+        account: sampleAccountInput(),
+        password: 'pw'
+      }),
+    (err: unknown) => err instanceof StoreError && err.code === 'keyring_unavailable'
+  )
+
+  // N02: secret persisted before set() throws must still be compensated and deleted.
+  const store = new RouterStore({
+    storage,
+    secrets,
+    getSecretProtection: async () => 'os-keyring',
+    now: () => Date.parse('2026-12-26T00:00:00.000Z'),
+    maxShardBytes: 700,
+    shardSpan: 100
+  })
+  throwAfterSecretSet = true
+  await assert.rejects(
+    () =>
+      store.saveAccount({
+        expectedRevision: 0,
+        account: sampleAccountInput(),
+        password: 'pw'
+      }),
+    /ack lost/
+  )
+  throwAfterSecretSet = false
+  assert.equal(secretMap.size, 0)
+
+  // B03: reject dots in key segments so keys can never collide across accounts/folders.
+  assert.throws(() => formatCursorKey('a.b', 'c'), StoreError)
+  assert.notEqual(formatCursorKey('ab', 'c'), formatCursorKey('a', 'bc'))
+
+  // M20: EVERY child shard after recursive split must stay <= maxShardBytes (700).
+  for (let uid = 1; uid <= 6; uid++) {
+    await store.putProcessedEntry('acc-1', 'inbox', 100, uid, {
+      key: `acc-1:inbox:100:${uid}`,
+      archiveId: `archive-${String(uid).padStart(8, '0')}`,
+      archiveDir: `/archive-root/2026-12/item-${uid}`,
+      metaPath: `/archive-root/2026-12/item-${uid}/mail-meta.json`,
+      ruleId: 'rule-1',
+      recordId: `rec-${uid}`,
+      status: 'accepted',
+      truncated: false,
+      markAsReadStatus: 'not_requested',
+      updatedAt: '2026-12-26T00:00:00.000Z'
+    })
+  }
+  const idx = storageMap.get(formatProcessedIndexKey('acc-1', 'inbox', 100)) as {
+    ranges: Array<{ key: string }>
+  }
+  for (const r of idx.ranges) {
+    const bytes = Buffer.byteLength(JSON.stringify(storageMap.get(r.key)), 'utf8')
+    assert.ok(bytes <= 700, `Expected shard ${r.key} <= 700 bytes, got ${bytes}`)
+  }
+
+  // M21: refuse overwriting newer schemaVersion cursor and dispatch record.
+  storageMap.set(formatCursorKey('acc-1', 'newer'), { schemaVersion: 2, accountId: 'acc-1', folderId: 'newer' })
+  await assert.rejects(
+    () =>
+      store.saveCursor({
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        accountId: 'acc-1',
+        folderId: 'newer',
+        uidValidity: 1,
+        lastUid: 1,
+        initialized: true,
+        processedKeys: [],
+        updatedAt: '2026-12-26T00:00:00.000Z'
+      }),
+    (err: unknown) => err instanceof StoreError && err.code === 'schema_unsupported'
+  )
+
+  // M18: recoverInFlightRecords finds primary `sending` record even when index update failed.
+  const pending: DispatchRecord = {
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    id: 'rec-no-idx',
+    archiveId: 'arch-x',
+    archiveDir: '/archive-root/x',
+    metaPath: '/archive-root/x/mail-meta.json',
+    ruleId: 'rule-1',
+    targetId: 't-local',
+    targetKind: 'local',
+    status: 'pending',
+    markAsReadStatus: 'skipped',
+    markAsReadError: null,
+    error: null,
+    createdAt: '2026-12-26T00:00:00.000Z',
+    updatedAt: '2026-12-26T00:00:00.000Z'
+  }
+  await store.saveDispatchRecord(pending)
+  failIndexWrite = true
+  await assert.rejects(() => store.updateDispatchRecord('rec-no-idx', (r) => ({ ...r, status: 'sending' })))
+  failIndexWrite = false
+  const rec = await store.recoverInFlightRecords()
+  assert.deepEqual(rec.recoveredIds, ['rec-no-idx'])
+  assert.equal((await store.getDispatchRecord('rec-no-idx'))?.status, 'uncertain')
 })

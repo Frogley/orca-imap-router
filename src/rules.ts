@@ -1,7 +1,7 @@
 import { hasEmptyConditions } from './contracts.ts'
 import type { MailPartSummary } from './mail/bodystructure.ts'
 import type { MailSummary } from './mail/imap.ts'
-import type { ParsedMail } from './mail/mime.ts'
+import { classifyMimePart, type ParsedMail } from './mail/mime.ts'
 import {
   BODY_MATCH_CHUNK_BYTES,
   MAX_ATTACHMENT_NAME_MATCH_BYTES,
@@ -109,15 +109,25 @@ export type FirstMatchResult =
       warnings: string[]
     }
 
-/** Shared attachment classification matching Phase 1 diagnostics and MIME parsing. */
+/** Shared attachment classification reusing the exact MIME parser classifier. */
 export function isAttachmentSummaryPart(part: MailPartSummary): boolean {
   return (
-    part.disposition === 'attachment' ||
-    (part.disposition !== 'inline' &&
-      Boolean(part.filename) &&
-      part.contentType !== 'text/plain' &&
-      part.contentType !== 'text/html')
+    classifyMimePart({
+      contentType: part.contentType,
+      disposition: part.disposition,
+      contentId: part.contentId,
+      filename: part.filename
+    }) === 'attachment'
   )
+}
+
+function selectTopLevelAttachmentSummaryParts(summary: MailSummary): MailPartSummary[] | null {
+  if (summary.structureStatus !== 'available') return null
+  // Defer to full MIME parsing when nested message/rfc822 parts exist to avoid miscounting inner parts.
+  if (summary.parts.some((p) => p.contentType.toLowerCase() === 'message/rfc822')) {
+    return null
+  }
+  return summary.parts.filter(isAttachmentSummaryPart)
 }
 
 function normalizeSender(raw: string): string {
@@ -307,6 +317,22 @@ function checkSenderPreconditions(compiledRule: CompiledRule, fromAddress: strin
   return true
 }
 
+function withActiveMatchClock<T>(
+  budget: MatchBudget,
+  elapsedRef: { elapsedMs: number; maxTimeMs: number },
+  nowFn: () => number,
+  run: () => T
+): T {
+  const segStart = nowFn()
+  budget.now = nowFn
+  budget.deadlineMs = segStart + Math.max(0, elapsedRef.maxTimeMs - elapsedRef.elapsedMs)
+  try {
+    return run()
+  } finally {
+    elapsedRef.elapsedMs += Math.max(0, nowFn() - segStart)
+  }
+}
+
 function matchSingleTextWithBudget(
   text: string,
   condition: Extract<CompiledCondition, { kind: 'text_contains' | 'text_regex' }>,
@@ -331,7 +357,14 @@ function matchSingleTextWithBudget(
     return { decision: 'rejected' }
   }
 
-  const res = matchSafeRegex(condition.plan, bounded, budget)
+  // When input is truncated, NEVER call finish() so `$` end-anchors cannot false-match the cut boundary.
+  let res: 'matched' | 'not_matched' | 'budget_exceeded'
+  if (truncated) {
+    const matcher = createSafeRegexMatcher(condition.plan, budget)
+    res = matcher.feed(bounded)
+  } else {
+    res = matchSafeRegex(condition.plan, bounded, budget)
+  }
   if (res === 'budget_exceeded') {
     return {
       decision: 'incomplete',
@@ -395,15 +428,7 @@ function matchBodyWithChunks(
       break
     }
   }
-  const finishRes = matcher.finish()
-  if (finishRes === 'budget_exceeded') {
-    return {
-      decision: 'incomplete',
-      errorCode: 'regex_budget_exceeded',
-      reason: 'Regex matching exceeded step or time budget on body'
-    }
-  }
-  if (finishRes === 'matched') return { decision: 'matched' }
+  // Never confirm end-of-input anchors (`$`) when body text was truncated.
   if (truncated || bodyTruncated) {
     return {
       decision: 'incomplete',
@@ -413,6 +438,15 @@ function matchBodyWithChunks(
         : 'Body was truncated before full rule evaluation'
     }
   }
+  const finishRes = matcher.finish()
+  if (finishRes === 'budget_exceeded') {
+    return {
+      decision: 'incomplete',
+      errorCode: 'regex_budget_exceeded',
+      reason: 'Regex matching exceeded step or time budget on body'
+    }
+  }
+  if (finishRes === 'matched') return { decision: 'matched' }
   return { decision: 'rejected' }
 }
 
@@ -447,10 +481,7 @@ export function evaluateSummary(
     return { decision: 'matched', warnings }
   }
 
-  const attachmentParts =
-    summary.structureStatus === 'available'
-      ? summary.parts.filter(isAttachmentSummaryPart)
-      : null
+  const attachmentParts = selectTopLevelAttachmentSummaryParts(summary)
 
   const decisions: MatchDecision[] = []
   let firstIncomplete: { errorCode: string; reason: string } | null = null
@@ -590,8 +621,7 @@ export function evaluateFull(
       : summary.structureStatus === 'available' || parsed.complete
 
   const attachmentLimitHit = parsed.warnings.some((w) => w.startsWith('attachment_limit_exceeded'))
-  const fallbackSummaryAttachments =
-    summary.structureStatus === 'available' ? summary.parts.filter(isAttachmentSummaryPart) : null
+  const fallbackSummaryAttachments = selectTopLevelAttachmentSummaryParts(summary)
 
   const decisions: MatchDecision[] = []
   let firstIncomplete: { errorCode: string; reason: string } | null = null
@@ -760,17 +790,23 @@ export async function matchFirstRule(input: {
   accountId: string
   folderId: string
   summary: MailSummary
-  loadFullContent?: () => Promise<RuleFullContent | null>
+  loadFullContent?: (rule: RoutingRule) => Promise<RuleFullContent | null>
   budget?: MatchBudget
   now?: () => number
 }): Promise<FirstMatchResult> {
+  const nowFn = input.now ?? input.budget?.now ?? Date.now
   const budget =
     input.budget ??
     createMatchBudget({
       maxSteps: MAX_EMAIL_MATCH_STEPS,
-      deadlineMs: (input.now ?? Date.now)() + MAX_EMAIL_MATCH_TIME_MS,
-      now: input.now
+      deadlineMs: nowFn() + MAX_EMAIL_MATCH_TIME_MS,
+      now: nowFn
     })
+  // Track only active regex matching time so async IMAP fetch latency never trips regex_budget_exceeded.
+  const elapsedRef = {
+    elapsedMs: 0,
+    maxTimeMs: Math.max(0, budget.deadlineMs - nowFn())
+  }
   const warnings: string[] = []
   let usedFullContent = false
   let loadedContent: RuleFullContent | null = null
@@ -783,7 +819,9 @@ export async function matchFirstRule(input: {
   })
 
   for (const candidate of candidates) {
-    const stage1 = evaluateSummary(candidate, input.summary, budget)
+    const stage1 = withActiveMatchClock(budget, elapsedRef, nowFn, () =>
+      evaluateSummary(candidate, input.summary, budget)
+    )
     warnings.push(...stage1.warnings)
     if (stage1.decision === 'rejected') continue
     if (stage1.decision === 'matched') {
@@ -822,7 +860,7 @@ export async function matchFirstRule(input: {
         }
       }
       try {
-        loadedContent = await input.loadFullContent()
+        loadedContent = await input.loadFullContent(candidate.rule)
       } catch (err) {
         return {
           outcome: 'incomplete',
@@ -848,7 +886,9 @@ export async function matchFirstRule(input: {
       }
     }
 
-    const stage2 = evaluateFull(candidate, input.summary, loadedContent, budget)
+    const stage2 = withActiveMatchClock(budget, elapsedRef, nowFn, () =>
+      evaluateFull(candidate, input.summary, loadedContent!, budget)
+    )
     warnings.push(...stage2.warnings)
     if (stage2.decision === 'rejected') continue
     if (stage2.decision === 'matched') {

@@ -61,6 +61,7 @@ function createHarness(rootDir: string, options?: { maxMessageBytes?: number }) 
   const store = new RouterStore({
     storage,
     secrets,
+    getSecretProtection: async () => 'os-keyring',
     now: () => Date.parse('2026-12-26T02:00:00.000Z'),
     maxProcessedKeys: 2
   })
@@ -497,4 +498,226 @@ test('reuses committed archive on crash recovery and does not blindly resend int
   assert.equal((await store.getDispatchRecord('rec-sending-12'))?.status, 'uncertain')
   assert.equal(res.skippedDuplicateCount, 1)
   assert.equal(res.nextLastUid, 12)
+})
+
+test('aborts batch on mid-batch UIDVALIDITY change, honors per-rule fetch limit, and propagates incomplete MIME (O3)', async () => {
+  const root = await makeRoot('sync-r1-fixes')
+  const { store, intents, config } = createHarness(root, { maxMessageBytes: 1024 })
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 500,
+    lastUid: 10,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+
+  // B05: UIDVALIDITY flips right after UID 11 markAsSeen -> UID 12 must NOT be processed with stale summary.
+  let examineCount = 0
+  const processedFull: number[] = []
+  const cli: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      return { status: 'accepted', receiptId: 'r-ok' }
+    }
+  }
+  const uvFlipClient = createFakeClient({
+    examine: () => {
+      examineCount += 1
+      return { folder: 'INBOX', exists: 12, uidValidity: examineCount >= 2 ? 777 : 500, uidNext: 13 }
+    },
+    searchUidsAfter: (after) => [11, 12].filter((u) => u > after),
+    summaries: new Map([
+      [11, makeSummary(11, 'priority 11')],
+      [12, makeSummary(12, 'priority 12')]
+    ]),
+    full: (uid) => {
+      processedFull.push(uid)
+      return makeParsed(uid, `priority ${uid}`)
+    },
+    markAsSeen: () => ({ marked: true })
+  })
+  const uvFlipRes = await syncFolder({
+    config,
+    accountId: 'acc-1',
+    folder: config.accounts[0].folders[0],
+    client: uvFlipClient,
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.equal(uvFlipRes.uidValidityChanged, true)
+  assert.equal(uvFlipRes.status, 'incomplete')
+  assert.deepEqual(processedFull, [11])
+
+  // M06: high-priority rule (1 KiB) evaluates 2 KiB message via bounded part fetch, NOT low-priority 4 KiB full fetch.
+  const m06Config: RouterConfig = {
+    ...config,
+    archiveProfiles: [
+      { ...config.archiveProfiles[0], id: 'small', maxMessageBytes: 1024 },
+      { ...config.archiveProfiles[0], id: 'large', maxMessageBytes: 4096 }
+    ],
+    rules: [
+      {
+        ...config.rules[0],
+        id: 'r-small',
+        priority: 1,
+        archiveProfileId: 'small',
+        conditions: [{ field: 'body', operator: 'contains', value: 'hit' }]
+      },
+      {
+        ...config.rules[1],
+        id: 'r-large',
+        priority: 2,
+        archiveProfileId: 'large',
+        conditions: [{ field: 'body', operator: 'contains', value: 'other' }]
+      }
+    ]
+  }
+  const trace: string[] = []
+  const m06Client = createFakeClient({
+    examine: () => ({ folder: 'INBOX', exists: 20, uidValidity: 500, uidNext: 21 }),
+    searchUidsAfter: () => [20],
+    summaries: new Map([[20, makeSummary(20, 'neutral', 2048)]]),
+    full: (uid) => {
+      trace.push(`full:${uid}`)
+      return makeParsed(uid, 'neutral')
+    },
+    bodyParts: (uid, opts) => {
+      trace.push(`part:${uid}:${opts.maxBytes}`)
+      return {
+        uid,
+        plainText: 'hit inside bounded body',
+        html: null,
+        searchableText: 'hit inside bounded body',
+        bodyTruncated: false,
+        warnings: []
+      }
+    }
+  })
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 500,
+    lastUid: 19,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  await syncFolder({
+    config: m06Config,
+    accountId: 'acc-1',
+    folder: m06Config.accounts[0].folders[0],
+    client: m06Client,
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  assert.deepEqual(trace, ['part:20:1024'])
+
+  // M08 + N04: incomplete MIME (`complete: false`) with `markAsRead: false` marks archived `truncated: true` and `markAsReadStatus: 'skipped'`.
+  const m08Config: RouterConfig = {
+    ...config,
+    rules: [{ ...config.rules[0], markAsRead: false }]
+  }
+  const m08Client = createFakeClient({
+    examine: () => ({ folder: 'INBOX', exists: 30, uidValidity: 500, uidNext: 31 }),
+    searchUidsAfter: () => [30],
+    summaries: new Map([[30, makeSummary(30, 'priority incomplete-mime', 200)]]),
+    full: (uid) => ({
+      ...makeParsed(uid, 'priority incomplete-mime'),
+      complete: false,
+      warnings: ['attachment_limit_exceeded: omitted']
+    })
+  })
+  await store.saveCursor({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    accountId: 'acc-1',
+    folderId: 'inbox',
+    uidValidity: 500,
+    lastUid: 29,
+    initialized: true,
+    processedKeys: [],
+    updatedAt: '2026-12-26T02:00:00.000Z'
+  })
+  await syncFolder({
+    config: m08Config,
+    accountId: 'acc-1',
+    folder: m08Config.accounts[0].folders[0],
+    client: m08Client,
+    deps: { store, cli, intents, notify: async () => ({ delivered: true }) }
+  })
+  const entry30 = await store.getProcessedEntry('acc-1', 'inbox', 500, 30)
+  assert.equal(entry30?.truncated, true)
+  assert.equal(entry30?.markAsReadStatus, 'skipped')
+
+  // M05: targeted backfill for rule-low must NOT resume a pending record owned by rule-high.
+  const preBundle = await archiveMessage({
+    profile: config.archiveProfiles[0],
+    source: { accountId: 'acc-1', folderId: 'inbox', folder: 'INBOX', uidValidity: 500, uid: 40 },
+    matchedRuleId: 'rule-high',
+    parsedMail: makeParsed(40, 'priority pending'),
+    internalDate: '2026-12-26T01:00:00Z'
+  })
+  await store.saveDispatchRecord({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    id: 'rec-pending-40',
+    archiveId: preBundle.archiveId,
+    archiveDir: preBundle.archiveDir,
+    metaPath: preBundle.metaPath,
+    ruleId: 'rule-high',
+    targetId: 't-local',
+    targetKind: 'local',
+    status: 'pending',
+    markAsReadStatus: 'skipped',
+    markAsReadError: null,
+    error: null,
+    createdAt: '2026-12-26T01:00:00Z',
+    updatedAt: '2026-12-26T01:00:00Z',
+    targetSnapshot: { id: 't-local', kind: 'local', notify: true }
+  })
+  await store.putProcessedEntry('acc-1', 'inbox', 500, 40, {
+    key: 'acc-1:inbox:500:40',
+    archiveId: preBundle.archiveId,
+    archiveDir: preBundle.archiveDir,
+    metaPath: preBundle.metaPath,
+    ruleId: 'rule-high',
+    recordId: 'rec-pending-40',
+    status: 'pending',
+    truncated: false,
+    markAsReadStatus: 'skipped',
+    updatedAt: '2026-12-26T01:00:00Z'
+  })
+  let m05Notified = 0
+  const bfM05 = await backfillFolder(
+    {
+      config,
+      accountId: 'acc-1',
+      folder: config.accounts[0].folders[0],
+      client: createFakeClient({
+        examine: () => ({ folder: 'INBOX', exists: 40, uidValidity: 500, uidNext: 41 }),
+        searchUidsSince: () => [40],
+        summaries: new Map([[40, makeSummary(40, 'priority pending')]])
+      }),
+      dateSince: '2026-12-20',
+      dateUntil: '2026-12-26',
+      targetRuleId: 'rule-low'
+    },
+    {
+      store,
+      cli,
+      intents,
+      notify: async () => {
+        m05Notified += 1
+        return { delivered: true }
+      }
+    }
+  )
+  assert.equal(bfM05.skippedOtherRuleCount, 1)
+  assert.equal(m05Notified, 0)
+  assert.equal((await store.getDispatchRecord('rec-pending-40'))?.status, 'pending')
 })

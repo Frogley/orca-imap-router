@@ -86,36 +86,44 @@ const TRAILING_PUNCT_CHARS = new Set([
 ])
 
 function trimTrailingPunctuation(raw: string): string {
-  let out = raw
-  while (out.length > 0) {
-    const last = out[out.length - 1]
+  let end = raw.length
+  let opens = 0
+  let closes = 0
+  for (let i = 0; i < end; i++) {
+    if (raw[i] === '(') opens += 1
+    else if (raw[i] === ')') closes += 1
+  }
+  while (end > 0) {
+    const last = raw[end - 1]
     if (TRAILING_PUNCT_CHARS.has(last)) {
-      out = out.slice(0, -1)
+      end -= 1
       continue
     }
-    if (last === ')') {
-      const opens = (out.match(/\(/g) ?? []).length
-      const closes = (out.match(/\)/g) ?? []).length
-      if (closes > opens) {
-        out = out.slice(0, -1)
-        continue
-      }
+    if (last === ')' && closes > opens) {
+      closes -= 1
+      end -= 1
+      continue
     }
     break
   }
-  return out
+  return end === raw.length ? raw : raw.slice(0, end)
 }
 
 function normalizeHttpUrl(rawCandidate: string, maxUrlLength: number): {
   url: string | null
   tooLong: boolean
 } {
-  const cleaned = trimTrailingPunctuation(rawCandidate.trim()).replace(/[\x00-\x1f\x7f]/g, '')
-  if (!cleaned) return { url: null, tooLong: false }
-  // Only accept lowercase http:// or https:// schemes; reject uppercase or non-http schemes.
-  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+  const trimmed = rawCandidate.trim()
+  if (!trimmed) return { url: null, tooLong: false }
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
     return { url: null, tooLong: false }
   }
+  // Bound candidate length before punctuation stripping to avoid quadratic scans.
+  if (trimmed.length > maxUrlLength + 64) {
+    return { url: null, tooLong: true }
+  }
+  const cleaned = trimTrailingPunctuation(trimmed).replace(/[\x00-\x1f\x7f]/g, '')
+  if (!cleaned) return { url: null, tooLong: false }
   if (cleaned.length > maxUrlLength) {
     return { url: null, tooLong: true }
   }
@@ -128,6 +136,56 @@ function normalizeHttpUrl(rawCandidate: string, maxUrlLength: number): {
     return { url: cleaned, tooLong: false }
   } catch {
     return { url: null, tooLong: false }
+  }
+}
+
+const MAX_HTML_ATTR_SCAN_CHARS = 4096
+
+function extractHrefFromAttrs(attrs: string): string | null {
+  const m = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i)
+  if (!m) return null
+  return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '')
+}
+
+function scanHtmlHrefsLinear(
+  html: string,
+  onLink: (href: string, label?: string) => boolean
+): void {
+  const lower = html.toLowerCase()
+  let pos = 0
+  while (pos < html.length) {
+    const open = html.indexOf('<', pos)
+    if (open < 0) break
+    const nextChar = lower[open + 1]
+    if (!nextChar || nextChar < 'a' || nextChar > 'z') {
+      pos = open + 1
+      continue
+    }
+    const gt = html.indexOf('>', open + 1)
+    if (gt < 0) break
+    const tagEnd = Math.min(gt, open + MAX_HTML_ATTR_SCAN_CHARS)
+    if (gt - open > MAX_HTML_ATTR_SCAN_CHARS) {
+      pos = gt + 1
+      continue
+    }
+    const inner = html.slice(open + 1, tagEnd)
+    const spaceIdx = inner.search(/[\s/]/)
+    const tagName = (spaceIdx >= 0 ? inner.slice(0, spaceIdx) : inner).toLowerCase()
+    const attrs = spaceIdx >= 0 ? inner.slice(spaceIdx) : ''
+    const href = extractHrefFromAttrs(attrs)
+    if (href) {
+      if (tagName === 'a') {
+        const closeIdx = lower.indexOf('</a>', gt + 1)
+        if (closeIdx >= 0 && closeIdx - (gt + 1) <= MAX_HTML_ATTR_SCAN_CHARS) {
+          const label = extractLabelText(html.slice(gt + 1, closeIdx))
+          if (onLink(href, label)) return
+          pos = closeIdx + 4
+          continue
+        }
+      }
+      if (onLink(href)) return
+    }
+    pos = gt + 1
   }
 }
 
@@ -205,33 +263,7 @@ export function extractMailLinks(input: ExtractMailLinksInput): ExtractMailLinks
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
       .replace(/<style[\s\S]*?<\/style>/gi, ' ')
 
-    // Extract anchor tags first so visible link text can be kept as an optional label.
-    const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi
-    const extractHref = (attrs: string): string | null => {
-      const m = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i)
-      if (!m) return null
-      return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '')
-    }
-    let anchorMatch: RegExpExecArray | null
-    while ((anchorMatch = anchorRe.exec(sanitized)) !== null) {
-      const href = extractHref(anchorMatch[1])
-      if (href && pushLink(href, 'html', extractLabelText(anchorMatch[2]))) {
-        limitReached = true
-        break
-      }
-    }
-
-    // Also scan non-anchor href attributes (e.g. area tags) while ignoring img src / scripts.
-    if (!limitReached) {
-      const hrefAttrRe = /<[a-zA-Z][a-zA-Z0-9-]*\b([^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))[^>]*)>/gi
-      let attrMatch: RegExpExecArray | null
-      while ((attrMatch = hrefAttrRe.exec(sanitized)) !== null) {
-        const rawHref = decodeHtmlEntities(attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '')
-        if (rawHref && pushLink(rawHref, 'html')) {
-          break
-        }
-      }
-    }
+    scanHtmlHrefsLinear(sanitized, (href, label) => pushLink(href, 'html', label))
   }
 
   return { links, warnings }

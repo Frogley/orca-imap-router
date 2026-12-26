@@ -391,11 +391,24 @@ test('validates Phase 2 routing rules, RouterConfig cross-references, AccountEdi
   assert.equal(dto.hasPassword, true)
   assert.equal(dto.hasProxyAuth, true)
 
-  assert.equal(requiresReauthorization(account, { ...account, label: 'New Label' }), false)
+  const renamedAccount: AccountConfig = { ...account, label: 'New Label' }
+  assert.equal(requiresReauthorization(account, renamedAccount), false)
   assert.equal(requiresReauthorization(account, { ...account, host: 'other.example.invalid' }), true)
   assert.equal(requiresReauthorization(account, { ...account, port: 143 }), true)
   assert.equal(requiresReauthorization(account, { ...account, username: 'other@example.invalid' }), true)
+  assert.equal(requiresReauthorization(account, { ...account, username: `${account.username} ` }), true)
   assert.equal(requiresReauthorization(account, { ...account, tlsMode: 'starttls' }), true)
+  assert.equal(
+    validateRouterConfig({
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      revision: 1,
+      accounts: [{ ...account, id: 'a.b' }],
+      archiveProfiles: [profile],
+      rules: [],
+      updatedAt: '2026-12-26T00:00:00Z'
+    }).ok,
+    false
+  )
   assert.equal(
     requiresProxyReauthorization(
       { protocol: 'http', host: 'p1.example.invalid', port: 8080 },

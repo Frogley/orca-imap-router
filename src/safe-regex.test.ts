@@ -21,6 +21,9 @@ test('rejects all forbidden ReDoS, backreference, lookaround, flag, and syntax p
     { pattern: '(a*)*' },
     { pattern: '(a?)*' },
     { pattern: '(a|aa)+' },
+    { pattern: '(aa?)+' },
+    { pattern: '(x|(a|aa))+' },
+    { pattern: '(é|É)+', flags: 'i' },
     { pattern: '(\\w+\\s*)+' },
     { pattern: 'a*a*a*b' },
     { pattern: 'a{1,1000000}' },
@@ -66,6 +69,14 @@ test('compiles and matches safe patterns with character classes, anchors, unicod
   assert.equal(p4.ok, true)
   if (p4.ok) {
     assert.equal(matchSafeRegex(p4.plan, 'xxaaabbbyy', createMatchBudget()), 'matched')
+  }
+
+  // N01: combine UTF-16 surrogate pair escapes in unicode mode.
+  const emojiEsc = compileSafeRegex('^\\uD83D\\uDE80$', 'u')
+  assert.equal(emojiEsc.ok, true)
+  if (emojiEsc.ok) {
+    assert.equal(matchSafeRegex(emojiEsc.plan, '🚀', createMatchBudget()), 'matched')
+    assert.equal(matchSafeRegex(emojiEsc.plan, '🚀!', createMatchBudget()), 'not_matched')
   }
 })
 

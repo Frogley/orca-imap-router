@@ -436,6 +436,8 @@ export class ImapClient {
     this.clientVersion = options.clientVersion ?? PLUGIN_VERSION
   }
 
+  readonly supportsWakeSignal = true
+
   get supportsIdle(): boolean {
     return this.capabilitiesKnown && this.capabilities.has('IDLE')
   }
@@ -787,6 +789,7 @@ export class ImapClient {
   /** Authenticate using LOGIN, refresh CAPABILITY (replacing prior set), and optionally send RFC 2971 ID. */
   async login(username: string, password: string, sendImapId: boolean): Promise<void> {
     return this.withLock(async () => {
+      // Keep exact username bytes consistent with AccountConfig identity comparison (no implicit trim).
       const userArg = formatImapArg(username)
       const passArg = formatImapArg(password)
       const tag = this.nextTag()
@@ -1247,21 +1250,35 @@ export class ImapClient {
           this.maxMessageBytes,
           limit
         )
-        let bytes: Uint8Array | null = null
+        let matchingSections: Array<{ section: string; origin: number | null; bytes: Uint8Array }> = []
+        let sawWrongOrigin = false
         for (const frame of frames) {
           if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
           const attrs = parseFetchFrame(frame.segments)
           if (!attrs || attrs.uid !== uid) continue
-          const section = (attrs.bodySections ?? []).find(
-            (s) => s.section === part.partId && (s.origin === 0 || s.origin === null)
-          )
-          if (section) {
-            bytes = section.bytes
-          } else if (attrs.bodySections && attrs.bodySections.some((s) => s.origin !== null && s.origin !== 0)) {
-            warnings.push(`unexpected_partial_origin_part_${part.partId}`)
+          for (const s of attrs.bodySections ?? []) {
+            if (s.section === part.partId && (s.origin === 0 || s.origin === null)) {
+              matchingSections.push(s)
+            } else if (s.section === part.partId && s.origin !== null && s.origin !== 0) {
+              sawWrongOrigin = true
+            }
           }
         }
-        if (bytes === null) continue
+        if (sawWrongOrigin) {
+          bodyTruncated = true
+          warnings.push(`unexpected_partial_origin_part_${part.partId}`)
+        }
+        if (matchingSections.length === 0) {
+          bodyTruncated = true
+          warnings.push(`body_part_missing_${part.partId}`)
+          continue
+        }
+        if (matchingSections.length > 1) {
+          bodyTruncated = true
+          warnings.push(`body_part_conflict_${part.partId}`)
+          continue
+        }
+        const bytes = matchingSections[0].bytes
         fetchedAnyCandidate = true
         remaining -= bytes.length
         if (
@@ -1270,6 +1287,9 @@ export class ImapClient {
         ) {
           bodyTruncated = true
           warnings.push(`body_part_truncated_${part.partId}`)
+        } else if (part.sizeBytes !== null && bytes.length < part.sizeBytes) {
+          bodyTruncated = true
+          warnings.push(`body_part_short_read_${part.partId}`)
         }
         const decoded = decodeBodyPartBytes(bytes, part.encoding, part.charset)
         if (decoded.lossyFallback) {
@@ -1411,8 +1431,15 @@ export class ImapClient {
     })
   }
 
-  /** Enter RFC 2177 IDLE and exit cleanly via DONE upon mail arrival, timeout, or AbortSignal. */
-  async idle(signal: AbortSignal, timeoutMs = 15 * 60 * 1000): Promise<ImapIdleResult> {
+  /**
+   * Enter RFC 2177 IDLE and exit cleanly via DONE upon mail arrival, timeout, shutdown `signal`,
+   * or optional `wakeSignal` (which waits for `+ idling` before sending DONE so the connection stays alive).
+   */
+  async idle(
+    signal: AbortSignal,
+    timeoutMs = 15 * 60 * 1000,
+    wakeSignal?: AbortSignal
+  ): Promise<ImapIdleResult> {
     return this.withLock(async () => {
       if (signal.aborted) return 'aborted'
       const tag = this.nextTag()
@@ -1460,10 +1487,15 @@ export class ImapClient {
         throw new ImapError('protocol_limit', `Unexpected IDLE response: ${frame.line}`)
       }
 
-      let reason: ImapIdleResult = sawNewMailDuringInit ? 'new_mail' : 'timeout'
-      if (!sawNewMailDuringInit) {
+      let reason: ImapIdleResult = sawNewMailDuringInit
+        ? 'new_mail'
+        : wakeSignal?.aborted
+          ? 'aborted'
+          : 'timeout'
+      if (!sawNewMailDuringInit && !wakeSignal?.aborted) {
         const pumpAbort = new AbortController()
         let abortListener: (() => void) | null = null
+        let wakeListener: (() => void) | null = null
         let timer: ReturnType<typeof setTimeout> | null = null
 
         try {
@@ -1484,7 +1516,9 @@ export class ImapClient {
 
             timer = setTimeout(() => finish('timeout'), timeoutMs)
             abortListener = () => finish('aborted')
+            wakeListener = () => finish('aborted')
             signal.addEventListener('abort', abortListener, { once: true })
+            wakeSignal?.addEventListener('abort', wakeListener, { once: true })
 
             const pump = async () => {
               try {
@@ -1516,6 +1550,7 @@ export class ImapClient {
           pumpAbort.abort()
           if (timer) clearTimeout(timer)
           if (abortListener) signal.removeEventListener('abort', abortListener)
+          if (wakeListener) wakeSignal?.removeEventListener('abort', wakeListener)
         }
       }
 

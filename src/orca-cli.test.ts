@@ -40,8 +40,16 @@ test('parses verified bot list and chat list envelopes, filters remote/closed it
                   agent: 'demo',
                   paused: false,
                   linked: false,
+                  remote: false,
                   specialty: 'secret-specialty',
                   chats: ['c-1']
+                },
+                {
+                  id: 'b-unknown',
+                  name: 'unknown-origin-bot',
+                  agent: 'demo',
+                  paused: false,
+                  linked: false
                 },
                 {
                   id: 'b-remote',
@@ -227,7 +235,7 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
         JSON.stringify({
           id: 'env-1',
           ok: true,
-          result: { receiptId: 'rcpt-1', requestId: 'retry-1' }
+          result: { receiptId: 'rcpt-1', retryRequestId: 'retry-1' }
         })
       )
   })
@@ -241,6 +249,66 @@ test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async 
     }),
     { status: 'accepted', receiptId: 'rcpt-1', requestId: 'retry-1' }
   )
+
+  // B04: exitCode 0 with empty object `{}` must be uncertain, NOT accepted.
+  const emptyObjResult = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult(JSON.stringify({ id: 'env-empty', ok: true, result: {} }))
+  })
+  assert.equal(
+    (await emptyObjResult.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })).status,
+    'uncertain'
+  )
+
+  // B04: `{ accepted: false }` must be failed, NOT accepted.
+  const rejectedResult = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult(JSON.stringify({ id: 'env-rej', ok: true, result: { accepted: false } }))
+  })
+  assert.equal(
+    (await rejectedResult.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })).status,
+    'failed'
+  )
+
+  // B04 + M15: `{ status: 'unknown', requestId: 'q' }` must be uncertain without guessing generic requestId is replayable.
+  const unknownResult = new DefaultOrcaCliClient({
+    runner: async () =>
+      makeOkResult(JSON.stringify({ id: 'env-unk', ok: true, result: { status: 'unknown', requestId: 'q' } }))
+  })
+  const unkRes = await unknownResult.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })
+  assert.equal(unkRes.status, 'uncertain')
+  if (unkRes.status === 'uncertain') {
+    assert.equal(unkRes.requestId, undefined)
+  }
+
+  // M15: uncertain status with explicit retryRequestId preserves it for replay.
+  const replayableUncertain = new DefaultOrcaCliClient({
+    runner: async () =>
+      makeOkResult(
+        JSON.stringify({
+          id: 'env-rep',
+          ok: true,
+          result: { status: 'unknown', retryRequestId: 'retry-9' }
+        })
+      )
+  })
+  const repRes = await replayableUncertain.sendHandoff({ kind: 'session', sessionId: 'sess-1', subject: 'Sub', body: 'Body' })
+  assert.equal(repRes.status, 'uncertain')
+  if (repRes.status === 'uncertain') {
+    assert.equal(repRes.requestId, 'retry-9')
+  }
+
+  // M13: custom env passed to client is filtered through the allowlist before hitting runner.
+  let seenEnv: NodeJS.ProcessEnv | undefined
+  const envClient = new DefaultOrcaCliClient({
+    env: { PATH: '/usr/bin', SECRET_TOKEN: 'must-not-leak', ORCA_REMOTE_HOST: 'evil' },
+    runner: async (req) => {
+      seenEnv = req.env
+      return makeOkResult(JSON.stringify({ id: 'env-e', ok: true, result: { accepted: true } }))
+    }
+  })
+  await envClient.sendHandoff({ kind: 'session', sessionId: 's', subject: 'x', body: 'y' })
+  assert.equal(seenEnv?.SECRET_TOKEN, undefined)
+  assert.equal(seenEnv?.ORCA_REMOTE_HOST, undefined)
+  assert.equal(seenEnv?.PATH, '/usr/bin')
 
   // exitCode 0 with missing result object must be uncertain, NOT accepted.
   const missingResult = new DefaultOrcaCliClient({

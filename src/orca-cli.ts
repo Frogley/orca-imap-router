@@ -115,6 +115,7 @@ export type OrcaCliClientOptions = {
   maxStdoutBytes?: number
   maxStderrBytes?: number
   localBotFilter?: (rawBot: Record<string, unknown>, unreachable: unknown) => boolean
+  verifyTargetBeforeSend?: boolean
   env?: NodeJS.ProcessEnv
 }
 
@@ -199,11 +200,12 @@ function buildSafeChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.Pro
 export function createSpawnProcessRunner(): ProcessRunner {
   return (request: ProcessRunRequest) =>
     new Promise<ProcessRunResult>((resolve) => {
+      // Always enforce the environment allowlist at spawn boundary even when caller supplies `env`.
       const child = spawn(request.executable, [...request.args], {
         shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
-        env: request.env ?? buildSafeChildEnv()
+        env: buildSafeChildEnv(request.env ?? process.env)
       })
 
       const stdoutChunks: Buffer[] = []
@@ -212,33 +214,57 @@ export function createSpawnProcessRunner(): ProcessRunner {
       let stderrBytes = 0
       let timedOut = false
       let outputLimitExceeded = false
+      let exited = false
       let settled = false
       let killTimer: ReturnType<typeof setTimeout> | null = null
+      let forceSettleTimer: ReturnType<typeof setTimeout> | null = null
 
       const finish = (result: ProcessRunResult) => {
         if (settled) return
         settled = true
         clearTimeout(timeoutTimer)
         if (killTimer) clearTimeout(killTimer)
+        if (forceSettleTimer) clearTimeout(forceSettleTimer)
         request.signal?.removeEventListener('abort', onAbort)
         resolve(result)
       }
 
       const stopChild = () => {
-        if (!child.killed) {
-          try {
-            child.kill('SIGTERM')
-          } catch {
-            // ignore
-          }
+        if (exited) return
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        if (!killTimer) {
           killTimer = setTimeout(() => {
-            try {
-              if (!child.killed) child.kill('SIGKILL')
-            } catch {
-              // ignore
+            if (!exited) {
+              try {
+                child.kill('SIGKILL')
+              } catch {
+                // ignore
+              }
             }
           }, 500)
           killTimer.unref?.()
+        }
+        if (!forceSettleTimer) {
+          forceSettleTimer = setTimeout(() => {
+            if (!settled) {
+              child.stdout?.destroy()
+              child.stderr?.destroy()
+              child.stdin?.destroy()
+              finish({
+                exitCode: child.exitCode,
+                signal: child.signalCode,
+                stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+                stderr: Buffer.concat(stderrChunks).toString('utf8'),
+                timedOut,
+                outputLimitExceeded
+              })
+            }
+          }, 1500)
+          forceSettleTimer.unref?.()
         }
       }
 
@@ -283,7 +309,12 @@ export function createSpawnProcessRunner(): ProcessRunner {
         stderrChunks.push(chunk)
       })
 
+      child.on('exit', () => {
+        exited = true
+      })
+
       child.on('error', (err: NodeJS.ErrnoException) => {
+        exited = true
         finish({
           exitCode: null,
           signal: null,
@@ -296,6 +327,7 @@ export function createSpawnProcessRunner(): ProcessRunner {
       })
 
       child.on('close', (code, sig) => {
+        exited = true
         finish({
           exitCode: code,
           signal: sig,
@@ -395,12 +427,21 @@ function defaultIsLocalBot(
   if (typeof rawBot.location === 'string' && rawBot.location.trim().toLowerCase() !== 'local') {
     return false
   }
+  if (typeof rawBot.scope === 'string' && rawBot.scope.trim().toLowerCase() !== 'local') {
+    return false
+  }
   for (const key of ['server', 'onServer', 'client', 'onClient', 'peer', 'host']) {
     if (typeof rawBot[key] === 'string' && rawBot[key].trim().length > 0) {
       return false
     }
   }
-  return true
+  // Fail closed: require explicit positive local-origin marker unless caller supplies a verified filter.
+  const hasExplicitLocalOrigin =
+    rawBot.remote === false ||
+    rawBot.paired === false ||
+    (typeof rawBot.location === 'string' && rawBot.location.trim().toLowerCase() === 'local') ||
+    (typeof rawBot.scope === 'string' && rawBot.scope.trim().toLowerCase() === 'local')
+  return hasExplicitLocalOrigin
 }
 
 function parseBotListEnvelope(
@@ -552,7 +593,7 @@ function resolveExecutable(explicit?: string): string {
 }
 
 function extractReceiptId(resultObj: Record<string, unknown>): string | undefined {
-  for (const key of ['receiptId', 'messageId', 'handoffId', 'deliveryId', 'id']) {
+  for (const key of ['receiptId', 'handoffId', 'deliveryId', 'messageId']) {
     const val = resultObj[key]
     if (typeof val === 'string' && val.trim().length > 0) {
       return val.trim()
@@ -562,13 +603,58 @@ function extractReceiptId(resultObj: Record<string, unknown>): string | undefine
 }
 
 function extractReplayableRequestId(resultObj: Record<string, unknown>): string | undefined {
-  for (const key of ['retryRequestId', 'requestId']) {
-    const val = resultObj[key]
-    if (typeof val === 'string' && val.trim().length > 0 && !val.trim().startsWith('-')) {
-      return val.trim()
-    }
+  // Only accept an explicitly replayable retryRequestId; never guess that generic requestId is replayable.
+  const val = resultObj.retryRequestId
+  if (typeof val === 'string' && val.trim().length > 0 && !val.trim().startsWith('-')) {
+    return val.trim()
   }
   return undefined
+}
+
+function hasExplicitDeliveryConfirmation(resultObj: Record<string, unknown>): boolean {
+  if (
+    resultObj.accepted === true ||
+    resultObj.delivered === true ||
+    resultObj.queued === true ||
+    resultObj.sent === true
+  ) {
+    return true
+  }
+  if (typeof resultObj.status === 'string') {
+    const normalized = resultObj.status.trim().toLowerCase()
+    if (
+      normalized === 'accepted' ||
+      normalized === 'delivered' ||
+      normalized === 'queued' ||
+      normalized === 'sent'
+    ) {
+      return true
+    }
+  }
+  return extractReceiptId(resultObj) !== undefined
+}
+
+function isExplicitDeliveryRejection(resultObj: Record<string, unknown>): string | null {
+  if (resultObj.ok === false || resultObj.accepted === false || resultObj.delivered === false) {
+    return typeof resultObj.error === 'string' && resultObj.error.trim()
+      ? sanitizeCliText(resultObj.error)
+      : 'CLI result reported delivery rejected'
+  }
+  if (typeof resultObj.status === 'string') {
+    const normalized = resultObj.status.trim().toLowerCase()
+    if (normalized === 'failed' || normalized === 'rejected' || normalized === 'error') {
+      return typeof resultObj.error === 'string' && resultObj.error.trim()
+        ? sanitizeCliText(resultObj.error)
+        : `CLI result status "${normalized}"`
+    }
+  }
+  return null
+}
+
+function isExplicitUncertainStatus(resultObj: Record<string, unknown>): boolean {
+  if (typeof resultObj.status !== 'string') return false
+  const normalized = resultObj.status.trim().toLowerCase()
+  return normalized === 'unknown' || normalized === 'uncertain' || normalized === 'pending'
 }
 
 export class DefaultOrcaCliClient implements OrcaCliClient {
@@ -579,6 +665,7 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
   private readonly maxStdoutBytes: number
   private readonly maxStderrBytes: number
   private readonly localBotFilter: (rawBot: Record<string, unknown>, unreachable: unknown) => boolean
+  private readonly verifyTargetBeforeSend: boolean
   private readonly env: NodeJS.ProcessEnv | undefined
 
   constructor(options: OrcaCliClientOptions = {}) {
@@ -589,6 +676,7 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
     this.maxStdoutBytes = options.maxStdoutBytes ?? MAX_CLI_STDOUT_BYTES
     this.maxStderrBytes = options.maxStderrBytes ?? MAX_CLI_STDERR_BYTES
     this.localBotFilter = options.localBotFilter ?? defaultIsLocalBot
+    this.verifyTargetBeforeSend = options.verifyTargetBeforeSend ?? false
     this.env = options.env
   }
 
@@ -602,7 +690,7 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       timeoutMs: this.listTimeoutMs,
       maxStdoutBytes: this.maxStdoutBytes,
       maxStderrBytes: this.maxStderrBytes,
-      env: this.env ?? buildSafeChildEnv(),
+      env: buildSafeChildEnv(this.env ?? process.env),
       signal
     })
     if (res.spawnErrorCode) {
@@ -668,6 +756,35 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       }
     }
 
+    if (this.verifyTargetBeforeSend && input.kind === 'bot') {
+      try {
+        const bots = await this.listBots(signal)
+        if (!bots.some((b) => b.name === input.botName)) {
+          return {
+            status: 'failed',
+            errorCode: 'target_unavailable',
+            error: `Target bot "${input.botName}" is not available locally`
+          }
+        }
+        if (input.chatMode === 'existing' && input.chatId) {
+          const chats = await this.listBotChats(input.botName, signal)
+          if (!chats.some((c) => c.id === input.chatId)) {
+            return {
+              status: 'failed',
+              errorCode: 'target_unavailable',
+              error: `Target chat "${input.chatId}" is closed or unavailable`
+            }
+          }
+        }
+      } catch (err) {
+        return {
+          status: 'failed',
+          errorCode: err instanceof OrcaCliError ? err.code : 'target_unavailable',
+          error: sanitizeCliText(err instanceof Error ? err.message : String(err))
+        }
+      }
+    }
+
     const res = await this.runner({
       executable: this.executable,
       args,
@@ -675,7 +792,7 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       timeoutMs: this.sendTimeoutMs,
       maxStdoutBytes: this.maxStdoutBytes,
       maxStderrBytes: this.maxStderrBytes,
-      env: this.env ?? buildSafeChildEnv(),
+      env: buildSafeChildEnv(this.env ?? process.env),
       signal
     })
 
@@ -731,23 +848,54 @@ export class DefaultOrcaCliClient implements OrcaCliClient {
       }
     }
 
-    // Never treat exit code 0 alone as delivery confirmation without a structured object result.
-    if (res.exitCode !== 0 || !isRecord(envelope.result)) {
+    // Never treat exit code 0 or an unconfirmed object result as accepted delivery.
+    if (!isRecord(envelope.result)) {
       return {
         status: 'uncertain',
-        errorCode: !isRecord(envelope.result) ? 'cli_schema_mismatch' : 'dispatch_uncertain',
-        error: !isRecord(envelope.result)
-          ? 'CLI envelope ok=true missing structured result object'
-          : `CLI exited with non-zero code ${String(res.exitCode)} despite ok envelope`
+        errorCode: 'cli_schema_mismatch',
+        error: 'CLI envelope ok=true missing structured result object'
+      }
+    }
+
+    const replayRequestId = extractReplayableRequestId(envelope.result)
+    const rejectionReason = isExplicitDeliveryRejection(envelope.result)
+    if (rejectionReason) {
+      return {
+        status: 'failed',
+        errorCode: isTargetUnavailableMessage(rejectionReason)
+          ? 'target_unavailable'
+          : 'cli_rejected',
+        error: rejectionReason
+      }
+    }
+
+    if (res.exitCode !== 0) {
+      return {
+        status: 'uncertain',
+        errorCode: 'dispatch_uncertain',
+        error: `CLI exited with non-zero code ${String(res.exitCode)} despite ok envelope`,
+        ...(replayRequestId ? { requestId: replayRequestId } : {})
+      }
+    }
+
+    if (isExplicitUncertainStatus(envelope.result) || !hasExplicitDeliveryConfirmation(envelope.result)) {
+      return {
+        status: 'uncertain',
+        errorCode: isExplicitUncertainStatus(envelope.result)
+          ? 'dispatch_uncertain'
+          : 'cli_schema_mismatch',
+        error: isExplicitUncertainStatus(envelope.result)
+          ? 'CLI result reported uncertain delivery status'
+          : 'CLI result lacked verified delivery confirmation fields',
+        ...(replayRequestId ? { requestId: replayRequestId } : {})
       }
     }
 
     const receiptId = extractReceiptId(envelope.result)
-    const requestId = extractReplayableRequestId(envelope.result)
     return {
       status: 'accepted',
       ...(receiptId ? { receiptId } : {}),
-      ...(requestId ? { requestId } : {})
+      ...(replayRequestId ? { requestId: replayRequestId } : {})
     }
   }
 }

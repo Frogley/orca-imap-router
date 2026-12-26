@@ -988,6 +988,30 @@ export function parseEmailHeader(rawHeader: Uint8Array | string, uid: number): M
   }
 }
 
+/** Shared MIME part classifier used identically by summary pre-screening and full MIME parsing. */
+export function classifyMimePart(input: {
+  contentType: string
+  disposition: string | null
+  contentId: string | null
+  filename: string | null
+}): 'body' | 'inline' | 'attachment' {
+  const mimeType = input.contentType.trim().toLowerCase() || 'text/plain'
+  const disp = (input.disposition ?? '').trim().toLowerCase()
+  const hasContentId = Boolean(input.contentId && input.contentId.trim())
+  const hasFilename = Boolean(input.filename && input.filename.trim())
+  const isTextBodyCandidate = mimeType === 'text/plain' || mimeType === 'text/html'
+
+  if (disp === 'attachment') return 'attachment'
+  if (disp === 'inline' && (!isTextBodyCandidate || hasContentId || hasFilename)) return 'inline'
+  if (hasContentId && !isTextBodyCandidate) return 'inline'
+  if (hasFilename && !isTextBodyCandidate) return 'attachment'
+  if (isTextBodyCandidate || mimeType.startsWith('text/')) {
+    if (hasFilename && !isTextBodyCandidate) return 'attachment'
+    return 'body'
+  }
+  return 'attachment'
+}
+
 export function decodeTransferEncodingBytes(
   bodyBytes: Uint8Array,
   encodingRaw: string | undefined
@@ -1126,45 +1150,29 @@ export function parseEmail(raw: Uint8Array | string, uid: number): ParsedMail {
 
     const bytes = decodeTransferEncodingBytes(bodyBytes, headers['content-transfer-encoding'])
 
-    if (cd.value === 'attachment') {
+    const kind = classifyMimePart({
+      contentType: mimeType,
+      disposition: cd.value || null,
+      contentId,
+      filename: originalFilename
+    })
+    if (kind === 'attachment') {
       recordBinaryPart('attachment', partId, originalFilename, mimeType, contentId, bytes)
       return
     }
-
-    const isTextBodyCandidate = mimeType === 'text/plain' || mimeType === 'text/html'
-    if (cd.value === 'inline' && (!isTextBodyCandidate || contentId !== null || originalFilename !== null)) {
+    if (kind === 'inline') {
       recordBinaryPart('inline', partId, originalFilename, mimeType, contentId, bytes)
       return
     }
-
-    if (contentId !== null && !isTextBodyCandidate) {
-      recordBinaryPart('inline', partId, originalFilename, mimeType, contentId, bytes)
-      return
+    const decoded = decodeBytesWithCharsetResult(bytes, ct.params.charset)
+    if (decoded.lossyFallback) {
+      warnings.push(`charset_lossy_fallback: part ${partId} used ${decoded.usedCharset}`)
     }
-
-    if (originalFilename !== null && !isTextBodyCandidate) {
-      recordBinaryPart('attachment', partId, originalFilename, mimeType, contentId, bytes)
-      return
+    if (mimeType === 'text/html') {
+      htmlParts.push(decoded.text)
+    } else {
+      textParts.push(decoded.text)
     }
-
-    if (mimeType === 'text/plain' || mimeType === 'text/html' || mimeType.startsWith('text/')) {
-      if (originalFilename !== null && mimeType !== 'text/plain' && mimeType !== 'text/html') {
-        recordBinaryPart('attachment', partId, originalFilename, mimeType, contentId, bytes)
-        return
-      }
-      const decoded = decodeBytesWithCharsetResult(bytes, ct.params.charset)
-      if (decoded.lossyFallback) {
-        warnings.push(`charset_lossy_fallback: part ${partId} used ${decoded.usedCharset}`)
-      }
-      if (mimeType === 'text/html') {
-        htmlParts.push(decoded.text)
-      } else {
-        textParts.push(decoded.text)
-      }
-      return
-    }
-
-    recordBinaryPart('attachment', partId, originalFilename, mimeType, contentId, bytes)
   }
 
   walk(rawBytes, 0, 'root')

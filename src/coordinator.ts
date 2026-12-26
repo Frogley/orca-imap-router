@@ -331,35 +331,41 @@ export class AccountCoordinator {
     foldersToExamine: readonly FolderConfig[],
     work: (client: SyncImapClientLike, signal: AbortSignal) => Promise<T>
   ): Promise<T> {
-    const secrets = await this.deps.store.resolveAccountSecrets(runtime.account.id)
-    const sessionConfig: ImapSessionConfig = {
-      host: runtime.account.host,
-      port: runtime.account.port,
-      tlsMode: runtime.account.tlsMode,
-      username: runtime.account.username,
-      password: secrets.password,
-      sendImapId: runtime.account.sendImapId,
-      syncMode: 'manual',
-      pollIntervalMinutes: runtime.account.pollIntervalMinutes,
-      folders: foldersToExamine.map((f) => f.name),
-      ...(secrets.proxyUrl ? { proxyUrl: secrets.proxyUrl } : {})
-    }
-    const client = this.deps.createClient(sessionConfig)
-    const signal = runtime.controller.signal
-    const onAbort = () => client.destroy()
-    signal.addEventListener('abort', onAbort, { once: true })
-    try {
-      await client.connect(signal)
-      await client.login(sessionConfig.username, sessionConfig.password, sessionConfig.sendImapId)
-      return await work(client, signal)
-    } finally {
-      signal.removeEventListener('abort', onAbort)
-      if (signal.aborted) {
-        client.destroy()
-      } else {
-        await client.close().catch(() => client.destroy())
+    // Hold the per-account lock across the entire connect -> login -> work -> close lifecycle.
+    return this.deps.store.withAccountLock(runtime.account.id, async () => {
+      if (!runtime.account.enabled || runtime.controller.signal.aborted || this.stopped) {
+        throw new Error(`Account "${runtime.account.id}" is disabled or stopping`)
       }
-    }
+      const secrets = await this.deps.store.resolveAccountSecrets(runtime.account.id)
+      const sessionConfig: ImapSessionConfig = {
+        host: runtime.account.host,
+        port: runtime.account.port,
+        tlsMode: runtime.account.tlsMode,
+        username: runtime.account.username,
+        password: secrets.password,
+        sendImapId: runtime.account.sendImapId,
+        syncMode: 'manual',
+        pollIntervalMinutes: runtime.account.pollIntervalMinutes,
+        folders: foldersToExamine.map((f) => f.name),
+        ...(secrets.proxyUrl ? { proxyUrl: secrets.proxyUrl } : {})
+      }
+      const client = this.deps.createClient(sessionConfig)
+      const signal = runtime.controller.signal
+      const onAbort = () => client.destroy()
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        await client.connect(signal)
+        await client.login(sessionConfig.username, sessionConfig.password, sessionConfig.sendImapId)
+        return await work(client, signal)
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) {
+          client.destroy()
+        } else {
+          await client.close().catch(() => client.destroy())
+        }
+      }
+    })
   }
 
   async triggerCheckNow(
@@ -369,6 +375,9 @@ export class AccountCoordinator {
     const runtime = this.runtimes.get(accountId)
     if (!runtime || !this.config) {
       throw new Error(`Account "${accountId}" is not registered`)
+    }
+    if (!runtime.account.enabled) {
+      throw new Error(`Account "${accountId}" is disabled`)
     }
     const targetFolders =
       folderIds && folderIds.length > 0
@@ -430,6 +439,9 @@ export class AccountCoordinator {
     const runtime = this.runtimes.get(input.accountId)
     if (!runtime || !this.config) {
       throw new Error(`Account "${input.accountId}" is not registered`)
+    }
+    if (!runtime.account.enabled) {
+      throw new Error(`Account "${input.accountId}" is disabled`)
     }
     const folder = runtime.account.folders.find((f) => f.id === input.folderId)
     if (!folder) {

@@ -39,10 +39,11 @@ export type EffectiveModeReason =
 
 export type ImapSessionClientLike = {
   readonly supportsIdle: boolean
+  readonly supportsWakeSignal?: boolean
   connect(signal?: AbortSignal): Promise<void>
   login(username: string, password: string, sendImapId: boolean): Promise<void>
   examine(folder: string): Promise<ImapExamineResult>
-  idle(signal: AbortSignal, timeoutMs?: number): Promise<ImapIdleResult>
+  idle(signal: AbortSignal, timeoutMs?: number, wakeSignal?: AbortSignal): Promise<ImapIdleResult>
   close(): Promise<void>
   destroy(): void
 }
@@ -439,7 +440,9 @@ export class ImapSessionManager<
             const idleWindowMs = Math.min(this.idleRefreshMs, msUntilPoll)
             const waitCtl = this.createWaitSignal(signal)
             try {
-              const idleResult = await client.idle(waitCtl.signal, idleWindowMs)
+              const idleResult = client.supportsWakeSignal
+                ? await client.idle(signal, idleWindowMs, waitCtl.signal)
+                : await client.idle(waitCtl.signal, idleWindowMs)
               waitCtl.cleanup()
               if (signal.aborted) break
               if (this.taskQueue.length > 0) {
