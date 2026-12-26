@@ -1,2 +1,10 @@
 node_modules/
 .orca/
+.test-artifacts/
+.env
+.env.*
+*.local.json
+*.secret
+*.secret.*
+*.pem
+*.key

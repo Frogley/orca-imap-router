@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '24.x']
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Show runtime
+        run: node --version
+
+      - name: Public repository checks
+        run: node scripts/check-public.mjs
+
+      - name: Run core tests
+        run: |
+          node --experimental-strip-types --test \
+            src/mail/*.test.ts \
+            src/contracts.test.ts \
+            src/diagnostics.test.ts
+
+      - name: Install isolated type-check tooling
+        run: |
+          npm install \
+            --prefix "$RUNNER_TEMP/imap-router-tooling" \
+            --ignore-scripts \
+            --no-audit \
+            --no-fund \
+            --no-package-lock \
+            typescript@5.9.3 \
+            @types/node@22.15.30
+
+      - name: Type-check core
+        run: |
+          "$RUNNER_TEMP/imap-router-tooling/node_modules/.bin/tsc" \
+            --project tsconfig.core.json \
+            --noEmit \
+            --typeRoots "$RUNNER_TEMP/imap-router-tooling/node_modules/@types"

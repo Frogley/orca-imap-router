@@ -1,0 +1,285 @@
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const ROOT = process.cwd()
+const EXPECTED_CAPABILITIES = ['notifications:show', 'secrets:own', 'storage:own']
+const EXPECTED_PLUGIN_ID = 'imap-router'
+const ALLOWED_EMAIL_DOMAINS = [
+  'example.com',
+  'example.org',
+  'example.net',
+  'example.invalid'
+]
+
+function isAllowedEmailDomain(domain) {
+  return ALLOWED_EMAIL_DOMAINS.some(
+    (allowed) => domain === allowed || domain.endsWith(`.${allowed}`)
+  )
+}
+const ADAPTED_MAIL_FILES = [
+  'src/mail/providers.ts',
+  'src/mail/imap.ts',
+  'src/mail/imap.test.ts',
+  'src/mail/mime.ts',
+  'src/mail/mime.test.ts',
+  'src/mail/discover.ts',
+  'src/mail/discover.test.ts',
+  'src/mail/proxy.ts',
+  'src/mail/proxy.test.ts'
+]
+const ALLOWED_ORCA_IMPORTS = new Set(['orca', 'orca/worker', 'orca/testing', 'orca/host'])
+const FORBIDDEN_COUPLED_IDENTIFIERS = [
+  'extract' + 'Zip',
+  'extracted' + 'Files',
+  'download' + 'Links',
+  'downloadExternal' + 'Links',
+  'fall' + 'through'
+]
+const SKIP_DIRS = new Set(['.git', '.orca', '.test-artifacts', 'node_modules'])
+const TEXT_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.md',
+  '.yml',
+  '.yaml'
+])
+
+const errors = []
+
+function fail(message) {
+  errors.push(message)
+}
+
+function readUtf8(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), 'utf8')
+}
+
+function walkFiles(dirRel = '') {
+  const fullDir = path.join(ROOT, dirRel)
+  const entries = fs.readdirSync(fullDir, { withFileTypes: true })
+  const out = []
+  for (const entry of entries) {
+    if (SKIP_DIRS.has(entry.name)) continue
+    const rel = dirRel ? path.posix.join(dirRel, entry.name) : entry.name
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(rel))
+    } else if (entry.isFile()) {
+      out.push(rel)
+    }
+  }
+  return out
+}
+
+function checkManifest() {
+  const manifestPath = path.join(ROOT, 'orca-plugin.json')
+  if (!fs.existsSync(manifestPath)) {
+    fail('Missing orca-plugin.json')
+    return
+  }
+  let manifest
+  try {
+    manifest = JSON.parse(readUtf8('orca-plugin.json'))
+  } catch (err) {
+    fail(`Invalid orca-plugin.json: ${err instanceof Error ? err.message : String(err)}`)
+    return
+  }
+  if (manifest.id !== EXPECTED_PLUGIN_ID) {
+    fail(`Manifest id must be "${EXPECTED_PLUGIN_ID}", got "${String(manifest.id)}"`)
+  }
+  if (String(manifest.id ?? '').startsWith('orca-')) {
+    fail('Manifest id must not use the reserved "orca-" prefix')
+  }
+  const caps = Array.isArray(manifest.capabilities)
+    ? manifest.capabilities.map((item) => item?.kind).filter((item) => typeof item === 'string').sort()
+    : []
+  if (JSON.stringify(caps) !== JSON.stringify(EXPECTED_CAPABILITIES)) {
+    fail(`Manifest capabilities mismatch: expected ${JSON.stringify(EXPECTED_CAPABILITIES)}, got ${JSON.stringify(caps)}`)
+  }
+  const panels = Array.isArray(manifest.contributes?.panels) ? manifest.contributes.panels : []
+  if (panels.length !== 1 || panels[0]?.id !== EXPECTED_PLUGIN_ID) {
+    fail(`Manifest panel id must be "${EXPECTED_PLUGIN_ID}"`)
+  }
+}
+
+function checkLicenseAndAttribution() {
+  const licensePath = path.join(ROOT, 'LICENSE')
+  if (!fs.existsSync(licensePath)) {
+    fail('Missing root LICENSE file')
+  } else {
+    const licenseText = readUtf8('LICENSE')
+    for (const token of ['MIT License', 'Frogley', 'dengsixue-stack']) {
+      if (!licenseText.includes(token)) {
+        fail(`Root LICENSE is missing required text: ${token}`)
+      }
+    }
+  }
+
+  for (const relPath of ADAPTED_MAIL_FILES) {
+    const full = path.join(ROOT, relPath)
+    if (!fs.existsSync(full)) {
+      fail(`Missing adapted MIT file: ${relPath}`)
+      continue
+    }
+    const header = readUtf8(relPath).slice(0, 800)
+    if (!header.includes('SPDX-License-Identifier: MIT')) {
+      fail(`${relPath} is missing SPDX-License-Identifier: MIT header`)
+    }
+    if (!header.includes('dengsixue-stack')) {
+      fail(`${relPath} is missing upstream MIT copyright attribution`)
+    }
+  }
+}
+
+function checkNoPackageManifest() {
+  for (const forbidden of ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
+    if (fs.existsSync(path.join(ROOT, forbidden))) {
+      fail(`Repository must remain zero-dependency without ${forbidden}`)
+    }
+  }
+}
+
+function checkGitTrackedFiles() {
+  try {
+    const raw = execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8' })
+    const tracked = raw.split('\0').filter(Boolean)
+    for (const file of tracked) {
+      if (file.startsWith('.orca/') || file.startsWith('.test-artifacts/')) {
+        fail(`Forbidden path tracked by git: ${file}`)
+      }
+      if (
+        file === '.env' ||
+        file.startsWith('.env.') ||
+        file.endsWith('.local.json') ||
+        file.endsWith('.secret') ||
+        file.includes('.secret.') ||
+        file.endsWith('.pem') ||
+        file.endsWith('.key')
+      ) {
+        fail(`Sensitive file pattern tracked by git: ${file}`)
+      }
+    }
+  } catch {
+    fail('Unable to inspect tracked files via git ls-files')
+  }
+}
+
+function checkImports(relPath, content) {
+  if (!relPath.startsWith('src/') && !relPath.startsWith('scripts/')) return
+  const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g
+  const isCoreFile =
+    relPath === 'src/types.ts' ||
+    relPath === 'src/contracts.ts' ||
+    relPath === 'src/contracts.test.ts' ||
+    relPath === 'src/diagnostics.ts' ||
+    relPath === 'src/diagnostics.test.ts' ||
+    relPath.startsWith('src/mail/')
+
+  let match
+  while ((match = importRe.exec(content)) !== null) {
+    const spec = match[1]
+    if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('node:')) {
+      continue
+    }
+    if (ALLOWED_ORCA_IMPORTS.has(spec)) {
+      if (isCoreFile) {
+        fail(`${relPath} is a pure core module and must not import "${spec}"`)
+      }
+      continue
+    }
+    fail(`${relPath} imports disallowed external package "${spec}"`)
+  }
+}
+
+function checkContent(relPath, content) {
+  const isSelf = relPath === 'scripts/check-public.mjs'
+  const isCodeOrSchema =
+    relPath.startsWith('src/') ||
+    relPath.startsWith('schemas/') ||
+    relPath.startsWith('.github/') ||
+    relPath === 'orca-plugin.json'
+
+  if (!isSelf) {
+    const localPathPatterns = [
+      new RegExp('/' + 'Users/[^\\s"\'`)]+'),
+      new RegExp('/' + 'home/[^\\s"\'`)]+'),
+      new RegExp('[A-Za-z]:\\\\' + 'Users\\\\[^\\s"\'`)]+')
+    ]
+    for (const pattern of localPathPatterns) {
+      if (pattern.test(content)) {
+        fail(`${relPath} contains a forbidden local user path`)
+      }
+    }
+
+    const secretPatterns = [
+      new RegExp('-----BEGIN [A-Z0-9 ]*' + 'PRIVATE KEY-----'),
+      new RegExp('\\bgh' + 'p_[A-Za-z0-9]{20,}'),
+      new RegExp('\\bgithub_p' + 'at_[A-Za-z0-9_]{20,}'),
+      new RegExp('\\bs' + 'k-[A-Za-z0-9_-]{20,}')
+    ]
+    for (const pattern of secretPatterns) {
+      if (pattern.test(content)) {
+        fail(`${relPath} contains a potential secret or private key literal`)
+      }
+    }
+
+    const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g
+    let match
+    while ((match = emailRe.exec(content)) !== null) {
+      const domain = match[1].toLowerCase()
+      if (!isAllowedEmailDomain(domain)) {
+        fail(`${relPath} contains non-example email address domain "${domain}"`)
+      }
+    }
+  }
+
+  if (isCodeOrSchema) {
+    const isContractGuard = relPath === 'src/contracts.ts' || relPath === 'src/contracts.test.ts'
+    if (!isContractGuard) {
+      for (const word of FORBIDDEN_COUPLED_IDENTIFIERS) {
+        if (new RegExp(`\\b${word}\\b`, 'i').test(content)) {
+          fail(`${relPath} contains removed feature identifier "${word}"`)
+        }
+      }
+    }
+
+    const recursiveDeletePatterns = [
+      new RegExp('\\brm\\s+-[A-Za-z]*r[A-Za-z]*f'),
+      new RegExp('\\brm\\s+-[A-Za-z]*f[A-Za-z]*r'),
+      new RegExp('rmSync\\s*\\([^)]*recursive\\s*:\\s*true'),
+      new RegExp('\\.rm\\s*\\([^)]*recursive\\s*:\\s*true')
+    ]
+    for (const pattern of recursiveDeletePatterns) {
+      if (pattern.test(content)) {
+        fail(`${relPath} contains a forbidden recursive delete call`)
+      }
+    }
+  }
+
+  checkImports(relPath, content)
+}
+
+checkManifest()
+checkLicenseAndAttribution()
+checkNoPackageManifest()
+checkGitTrackedFiles()
+
+for (const relPath of walkFiles()) {
+  const ext = path.extname(relPath)
+  if (!TEXT_EXTENSIONS.has(ext) && path.basename(relPath) !== 'LICENSE') continue
+  checkContent(relPath, readUtf8(relPath))
+}
+
+if (errors.length > 0) {
+  console.error('Public repository check failed:')
+  for (const err of errors) {
+    console.error(`- ${err}`)
+  }
+  process.exit(1)
+}
+
+console.log('Public repository check passed.')
