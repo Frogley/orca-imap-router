@@ -34,6 +34,9 @@ const checkingProtectionAtom = atom<boolean>(false)
 const testingAtom = atom<boolean>(false)
 const formErrorAtom = atom<string | null>(null)
 
+let snapshotEventVersion = 0
+let latestDiagRequestSeq = 0
+
 const presetAtom = atom<ProviderPresetId>('163')
 const hostAtom = atom<string>(PROVIDER_PRESETS['163'].host)
 const portAtom = atom<string>(String(PROVIDER_PRESETS['163'].port))
@@ -96,10 +99,11 @@ function applyPreset(nextId: string): void {
 async function refreshProtection(): Promise<void> {
   if (read(checkingProtectionAtom)) return
   set(checkingProtectionAtom, true)
+  const requestVersion = snapshotEventVersion
   try {
     const answer = await plugin.request('router.checkProtection')
     const current = read(snapshotAtom)
-    if (current) {
+    if (current && requestVersion === snapshotEventVersion) {
       set(snapshotAtom, { ...current, secretProtection: answer.status })
     }
   } catch (err) {
@@ -145,6 +149,9 @@ async function runDiagnostic(): Promise<void> {
     set(proxyUrlAtom, '')
   }
   set(testingAtom, true)
+  const requestVersion = snapshotEventVersion
+  latestDiagRequestSeq += 1
+  const diagSeq = latestDiagRequestSeq
   try {
     const requestInput = {
       preset: read(presetAtom),
@@ -162,7 +169,7 @@ async function runDiagnostic(): Promise<void> {
     }
     const result = await plugin.request('router.testConnection', requestInput)
     const current = read(snapshotAtom)
-    if (current) {
+    if (current && requestVersion === snapshotEventVersion && diagSeq === latestDiagRequestSeq) {
       set(snapshotAtom, { ...current, lastDiagnostic: result })
     }
   } catch (err) {
@@ -174,15 +181,21 @@ async function runDiagnostic(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  snapshotEventVersion = 0
+  latestDiagRequestSeq = 0
   ctx.subscriptions.push(
     plugin.on('router.snapshotChanged', (next) => {
+      snapshotEventVersion += 1
       set(snapshotAtom, next)
     })
   )
+  const requestVersion = snapshotEventVersion
   void plugin
     .request('router.getSnapshot')
     .then((next) => {
-      set(snapshotAtom, next)
+      if (requestVersion === snapshotEventVersion) {
+        set(snapshotAtom, next)
+      }
     })
     .catch((err) => {
       set(formErrorAtom, `读取插件状态失败：${err instanceof Error ? err.message : String(err)}`)

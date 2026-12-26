@@ -466,3 +466,41 @@ test('rejects array-coerced enum bypasses, extra MailMetaV1 properties, and roll
     true
   )
 })
+
+test('rejects URL/credential host, undeclared proxyUrl, non-string subdirectoryTemplate, and uppercase URL schemes', () => {
+  assert.equal(
+    validateAccountConfig({
+      ...baseAccount(),
+      host: 'imaps://u:synthetic-secret@imap.example.invalid'
+    }).ok,
+    false
+  )
+  assert.equal(
+    validateAccountConfig({
+      ...baseAccount(),
+      proxyUrl: 'http://127.0.0.1:8080'
+    }).ok,
+    false
+  )
+  assert.equal(
+    validateAccountConfig({
+      ...baseAccount(),
+      proxy: { protocol: 'socks5', host: 'http://127.0.0.1', port: 1080 }
+    }).ok,
+    false
+  )
+  assert.equal(
+    validateArchiveProfile({
+      ...baseProfile(),
+      subdirectoryTemplate: ['{YYYY-MM}']
+    }).ok,
+    false
+  )
+  assert.equal(
+    validateMailMetaV1({
+      ...baseMailMeta(),
+      links: [{ url: 'HTTPS://example.invalid/path', source: 'html' }]
+    }).ok,
+    false
+  )
+})

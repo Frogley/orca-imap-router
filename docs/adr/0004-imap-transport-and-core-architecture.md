@@ -22,7 +22,7 @@
 
 3. **独立 `src/mail/session.ts` 与诚实的 `IDLE` 降级**：
    - 将连接状态机、指数退避（5s→15s→45s→120s→300s + 抖动）、`AbortSignal` 快速释放与 `auth_failed` 熔断从 Worker 中抽离为独立会话层。
-   - 依据账号 `syncMode`（`auto | poll | manual`）与服务器实际 `CAPABILITY` 决定 `effectiveMode`（`idle | poll | manual`），如实回报降级原因（如 `server_no_idle`、`idle_rejected`）。
+   - 依据账号 `syncMode`（`auto | poll | manual`）、服务器实际 `CAPABILITY` 与监听文件夹数量决定 `effectiveMode`（`idle | poll | manual`）：支持 `IDLE` 且仅监听 1 个文件夹时使用实时推送 + 轮询兜底；不支持 `IDLE` 或监听 ≥2 个文件夹时自动降级为单连接定时轮询（RFC 2177 单连接同时仅能在一个选中文件夹上 `IDLE`），并如实回报原因（如 `server_no_idle`、`idle_rejected`、`multi_folder_poll`）。
 
 4. **精确字节级解析与有界 `BODYSTRUCTURE`**：
    - `imap.ts` 通过 `segments` 精确绑定每个 `{N}` literal 与其响应属性（`BODYSTRUCTURE`、`BODY[HEADER.FIELDS ...]`、`BODY[]`），并严格校验响应 UID、日期语法（`YYYY-MM-DD` 含闰年）与资源上限（单行 256 KiB、头 512 KiB、邮件默认 32 MiB）。

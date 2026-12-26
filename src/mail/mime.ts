@@ -494,16 +494,77 @@ function truncateUtf8Safe(text: string, maxChars: number, maxBytes: number): str
   return out
 }
 
-function findAngleAddressOutsideQuotes(rawFrom: string): {
-  namePart: string
-  addrPart: string
-  trailingPart: string
-} | null {
+function stripRfc5322Comments(raw: string): { stripped: string; comments: string[] } {
+  let out = ''
+  const comments: string[] = []
+  let inQuotes = false
+  let escaped = false
+  let commentDepth = 0
+  let currentComment = ''
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (commentDepth > 0) {
+      if (escaped) {
+        currentComment += ch
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '(') {
+        commentDepth += 1
+        currentComment += ch
+      } else if (ch === ')') {
+        commentDepth -= 1
+        if (commentDepth === 0) {
+          const cleaned = currentComment.trim()
+          if (cleaned) comments.push(cleaned)
+          currentComment = ''
+          out += ' '
+        } else {
+          currentComment += ch
+        }
+      } else {
+        currentComment += ch
+      }
+      continue
+    }
+
+    if (inQuotes) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inQuotes = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inQuotes = true
+      out += ch
+      continue
+    }
+    if (ch === '(') {
+      commentDepth = 1
+      currentComment = ''
+      continue
+    }
+    out += ch
+  }
+
+  return { stripped: out.trim(), comments }
+}
+
+function findAngleAddressesOutsideQuotes(rawFrom: string): Array<{
+  openIdx: number
+  closeIdx: number
+}> {
+  const candidates: Array<{ openIdx: number; closeIdx: number }> = []
   let inQuotes = false
   let escaped = false
   let openIdx = -1
-  let closeIdx = -1
-  let candidate: { openIdx: number; closeIdx: number } | null = null
 
   for (let i = 0; i < rawFrom.length; i++) {
     const ch = rawFrom[i]
@@ -523,22 +584,32 @@ function findAngleAddressOutsideQuotes(rawFrom: string): {
     }
     if (ch === '<') {
       openIdx = i
-      closeIdx = -1
       continue
     }
     if (ch === '>' && openIdx >= 0) {
-      closeIdx = i
-      candidate = { openIdx, closeIdx }
+      candidates.push({ openIdx, closeIdx: i })
       openIdx = -1
     }
   }
 
-  if (!candidate) return null
-  return {
-    namePart: rawFrom.slice(0, candidate.openIdx),
-    addrPart: rawFrom.slice(candidate.openIdx + 1, candidate.closeIdx),
-    trailingPart: rawFrom.slice(candidate.closeIdx + 1)
+  return candidates
+}
+
+function hasCommaOutsideQuotes(text: string): boolean {
+  let inQuotes = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inQuotes = false
+      continue
+    }
+    if (ch === '"') inQuotes = true
+    else if (ch === ',') return true
   }
+  return false
 }
 
 function unquoteDisplayName(rawName: string): string {
@@ -554,22 +625,32 @@ function unquoteDisplayName(rawName: string): string {
 
 /**
  * Parse a single From address header into `{ name, address }`.
- * Scans angle brackets outside RFC 5322 quoted strings and before decoding RFC 2047 words
- * so spoofed addresses inside display names are never misclassified as the sender mailbox.
+ * Strips nested RFC 5322 comments and scans angle brackets outside quotes before decoding RFC 2047
+ * words so spoofed addresses in display names or comments never override the real sender mailbox.
+ * Ambiguous multi-address headers return an empty `address`.
  */
 export function parseAddressHeader(rawFrom: string | undefined): {
   name: string
   address: string
 } {
   if (!rawFrom) return { name: '', address: '' }
-  const trimmed = rawFrom.trim()
-  const angle = findAngleAddressOutsideQuotes(trimmed)
-  if (angle) {
-    const addr = angle.addrPart.trim()
-    const validAngleAddr = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/.test(addr) || /^[^<>\s@]+@[^<>\s@]+$/.test(addr)
-    const rawName = unquoteDisplayName(angle.namePart.trim() || angle.trailingPart.trim())
-    const decodedName = decodeMimeWords(rawName).trim()
-    if (validAngleAddr) {
+  const { stripped, comments } = stripRfc5322Comments(rawFrom)
+  const fallbackCommentName = comments.length > 0 ? decodeMimeWords(comments[0]).trim() : ''
+  const angles = findAngleAddressesOutsideQuotes(stripped)
+
+  if (angles.length > 1) {
+    return { name: decodeMimeWords(stripped).trim(), address: '' }
+  }
+
+  if (angles.length === 1) {
+    const { openIdx, closeIdx } = angles[0]
+    const before = stripped.slice(0, openIdx).trim()
+    const addr = stripped.slice(openIdx + 1, closeIdx).trim()
+    const after = stripped.slice(closeIdx + 1).trim()
+    const validAngleAddr = /^[^<>\s@]+@[^<>\s@]+$/.test(addr)
+    const rawName = unquoteDisplayName(before || after)
+    const decodedName = rawName ? decodeMimeWords(rawName).trim() : fallbackCommentName
+    if (validAngleAddr && !hasCommaOutsideQuotes(before) && !hasCommaOutsideQuotes(after)) {
       return {
         name: decodedName,
         address: addr.toLowerCase()
@@ -579,22 +660,22 @@ export function parseAddressHeader(rawFrom: string | undefined): {
   }
 
   // Quoted-only value (e.g. `"alias@example.invalid"`) has no mailbox address.
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+  if (stripped.startsWith('"') && stripped.endsWith('"')) {
     return {
-      name: decodeMimeWords(unquoteDisplayName(trimmed)).trim(),
+      name: decodeMimeWords(unquoteDisplayName(stripped)).trim(),
       address: ''
     }
   }
 
-  if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) {
+  if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(stripped)) {
     return {
-      name: '',
-      address: trimmed.toLowerCase()
+      name: fallbackCommentName,
+      address: stripped.toLowerCase()
     }
   }
 
   return {
-    name: decodeMimeWords(trimmed).trim(),
+    name: decodeMimeWords(stripped).trim(),
     address: ''
   }
 }

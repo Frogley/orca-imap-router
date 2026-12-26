@@ -10,6 +10,7 @@
  */
 import net from 'node:net'
 import tls from 'node:tls'
+import { isValidHost } from '../contracts.ts'
 import {
   DEFAULT_MAX_MESSAGE_BYTES,
   PLUGIN_ID,
@@ -38,9 +39,15 @@ export const MAX_METADATA_LITERAL_BYTES = 256 * 1024
 export const MAX_BATCH_UIDS = 40
 export const MAX_BATCH_COMMAND_BYTES = 4096
 export const MAX_QUEUED_FRAMES = 512
+export const MAX_COMMAND_FRAMES = 2048
+export const MAX_COMMAND_TEXT_BYTES = 4 * 1024 * 1024
+export const MAX_COMMAND_TOTAL_MS = 60_000
 export const DEFAULT_COMMAND_LITERAL_BUDGET_BYTES = 16 * 1024 * 1024
 export const DEFAULT_SEARCH_WINDOW_SIZE = 2000
+export const DEFAULT_DATE_SEARCH_MAX_WINDOWS = 12
+export const DEFAULT_DATE_SEARCH_BUDGET_MS = 12_000
 const MAX_SEARCH_WINDOWS = 50
+const MAX_IDLE_INIT_FRAMES = 256
 
 const IMAP_MAX_UID = 0xffffffff
 const IMAP_MONTHS = [
@@ -261,10 +268,17 @@ function isFatalTransportError(err: unknown): boolean {
 }
 
 function isDefinitiveAuthRejection(message: string): boolean {
-  if (/\[(?:UNAVAILABLE|TEMPFAIL|SERVERBUG|INUSE|LIMIT|OVERQUOTA)\]|TRY AGAIN|TEMPORARY|BUSY/i.test(message)) {
+  // Structured RFC 3501 / RFC 5530 response codes take precedence over free-form server text.
+  if (/\[(?:AUTHENTICATIONFAILED|AUTHORIZATIONFAILED)\]/i.test(message)) {
+    return true
+  }
+  if (/\[(?:UNAVAILABLE|TEMPFAIL|SERVERBUG|INUSE|LIMIT|OVERQUOTA|TRYCREATE)\]/i.test(message)) {
     return false
   }
-  return /\[(?:AUTHENTICATIONFAILED|AUTHORIZATIONFAILED)\]|INVALID CREDENTIALS|BAD PASSWORD|AUTHENTICATION FAILED|ERR\.LOGIN\.PASSERR|USER OR PASSWORD|AUTH(?:ENTICATION)?\s+DENIED|WRONG PASSWORD/i.test(
+  if (/TRY AGAIN|TEMPORARY|BUSY/i.test(message)) {
+    return false
+  }
+  return /INVALID CREDENTIALS|BAD PASSWORD|AUTHENTICATION FAILED|ERR\.LOGIN\.PASSERR|USER OR PASSWORD|AUTH(?:ENTICATION)?\s+DENIED|WRONG PASSWORD/i.test(
     message
   )
 }
@@ -303,8 +317,8 @@ function extractCapabilityTokens(line: string): string[] | null {
     .filter(Boolean)
 }
 
-function detectLiteralKind(lineParts: readonly string[]): 'header' | 'body' | 'metadata' {
-  const combined = lineParts.join('').toUpperCase()
+function detectLiteralKind(contextText: string): 'header' | 'body' | 'metadata' {
+  const combined = contextText.toUpperCase()
   if (/BODY\[\]\s*$/.test(combined) || /BODY\.PEEK\[\]\s*$/.test(combined)) {
     return 'body'
   }
@@ -440,7 +454,7 @@ export class ImapClient {
       }
 
       const { host, port, tlsMode, proxyUrl, allowInsecurePlain } = this.options
-      if (!host || /[\r\n\0\s]/.test(host)) {
+      if (!isValidHost(host)) {
         throw new ImapError('invalid_argument', 'Invalid IMAP host')
       }
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -605,6 +619,11 @@ export class ImapClient {
           this.capabilitiesKnown = false
           await this.refreshCapabilities(connectAbort.signal)
         }
+      } catch (err) {
+        if (connectAbort.signal.aborted || this.destroyed) {
+          this.destroy()
+        }
+        throw err
       } finally {
         signal?.removeEventListener('abort', onCallerAbort)
         if (this.pendingConnectAbort === connectAbort) {
@@ -802,15 +821,46 @@ export class ImapClient {
   }
 
   /**
-   * Bounded backward UID search used for read-only previews without issuing an unbounded `UID 1:*` query.
+   * Fetch the latest `limit` UIDs. Prefers sequence-number `FETCH <lo>:<hi> (UID)` when `exists`
+   * is known so sparse mailboxes never miss surviving mail or hit unbounded SEARCH limits.
    */
-  async searchLatestUids(limit: number, uidNext?: number): Promise<number[]> {
+  async searchLatestUids(
+    limit: number,
+    existsOrUidNext?: number,
+    explicitUidNext?: number
+  ): Promise<number[]> {
     return this.withLock(async () => {
       const targetCount = Math.max(1, Math.min(100, Math.floor(limit)))
+      const hasExplicitExists = explicitUidNext !== undefined
+      const exists = hasExplicitExists ? existsOrUidNext : undefined
+      const uidNext = hasExplicitExists ? explicitUidNext : existsOrUidNext
+
+      if (exists !== undefined) {
+        if (!Number.isSafeInteger(exists) || exists < 0) {
+          throw new ImapError('invalid_argument', `Invalid EXISTS count "${exists}"`)
+        }
+        if (exists === 0) return []
+        const lo = Math.max(1, exists - targetCount + 1)
+        const frames = await this.runCommand(`FETCH ${lo}:${exists} (UID)`)
+        const uidSet = new Set<number>()
+        for (const frame of frames) {
+          if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
+          const attrs = parseFetchFrame(frame.segments)
+          if (attrs?.uid !== null && attrs?.uid !== undefined) {
+            uidSet.add(attrs.uid)
+          }
+        }
+        return Array.from(uidSet)
+          .sort((a, b) => a - b)
+          .slice(-targetCount)
+      }
+
       const upper = uidNext !== undefined && uidNext > 1 ? Math.min(IMAP_MAX_UID, uidNext - 1) : null
       if (upper === null) {
-        const frames = await this.runCommand('UID SEARCH ALL')
-        return this.extractSearchUids(frames).slice(-targetCount)
+        throw new ImapError(
+          'protocol_limit',
+          'Cannot safely search latest UIDs without EXISTS or UIDNEXT metadata'
+        )
       }
 
       const found = new Set<number>()
@@ -825,6 +875,12 @@ export class ImapClient {
         hi = lo - 1
         windowsScanned += 1
       }
+      if (found.size === 0 && hi >= 1) {
+        throw new ImapError(
+          'protocol_limit',
+          'Bounded UID search reached window limit without finding surviving messages'
+        )
+      }
       return Array.from(found)
         .sort((a, b) => a - b)
         .slice(-targetCount)
@@ -833,9 +889,19 @@ export class ImapClient {
 
   /**
    * Search UIDs by IMAP INTERNALDATE range (`since` inclusive, `before` exclusive).
-   * When `maxUid` is supplied, queries bounded UID windows so large mailboxes never exceed line limits.
+   * When `exists` is supplied, scans bounded message sequence windows so sparse UIDNEXT gaps
+   * never trigger hundreds of redundant round trips.
    */
-  async searchUidsSince(range: ImapDateRange, maxUid?: number): Promise<number[]> {
+  async searchUidsSince(
+    range: ImapDateRange,
+    optionsOrMaxUid?:
+      | number
+      | {
+          exists?: number
+          maxWindows?: number
+          budgetMs?: number
+        }
+  ): Promise<number[]> {
     return this.withLock(async () => {
       const sinceToken = formatImapDate(range.since)
       let criteria = `SINCE ${sinceToken}`
@@ -850,9 +916,47 @@ export class ImapClient {
         criteria += ` BEFORE ${beforeToken}`
       }
 
+      const opts = typeof optionsOrMaxUid === 'number' ? undefined : optionsOrMaxUid
+      const maxUid = typeof optionsOrMaxUid === 'number' ? optionsOrMaxUid : undefined
+      const maxWindows = Math.max(1, opts?.maxWindows ?? DEFAULT_DATE_SEARCH_MAX_WINDOWS)
+      const budgetMs = Math.max(100, opts?.budgetMs ?? DEFAULT_DATE_SEARCH_BUDGET_MS)
+      const deadline = Date.now() + budgetMs
+
+      if (opts?.exists !== undefined) {
+        if (!Number.isSafeInteger(opts.exists) || opts.exists < 0) {
+          throw new ImapError('invalid_argument', `Invalid EXISTS count "${opts.exists}"`)
+        }
+        if (opts.exists === 0) return []
+        const collected = new Set<number>()
+        let windows = 0
+        for (let lo = 1; lo <= opts.exists; lo += DEFAULT_SEARCH_WINDOW_SIZE) {
+          windows += 1
+          if (windows > maxWindows || Date.now() >= deadline) {
+            throw new ImapError(
+              'protocol_limit',
+              'Date range search exceeded bounded window or time budget'
+            )
+          }
+          const hi = Math.min(opts.exists, lo + DEFAULT_SEARCH_WINDOW_SIZE - 1)
+          const frames = await this.runCommand(`UID SEARCH ${lo}:${hi} ${criteria}`)
+          for (const uid of this.extractSearchUids(frames)) {
+            collected.add(uid)
+          }
+        }
+        return Array.from(collected).sort((a, b) => a - b)
+      }
+
       if (maxUid !== undefined && isValidUid(maxUid)) {
         const collected = new Set<number>()
+        let windows = 0
         for (let lo = 1; lo <= maxUid; lo += DEFAULT_SEARCH_WINDOW_SIZE) {
+          windows += 1
+          if (windows > maxWindows || Date.now() >= deadline) {
+            throw new ImapError(
+              'protocol_limit',
+              'Date range search exceeded bounded window or time budget'
+            )
+          }
           const hi = Math.min(maxUid, lo + DEFAULT_SEARCH_WINDOW_SIZE - 1)
           const frames = await this.runCommand(`UID SEARCH UID ${lo}:${hi} ${criteria}`)
           for (const uid of this.extractSearchUids(frames, (u) => u >= lo && u <= hi)) {
@@ -891,7 +995,7 @@ export class ImapClient {
     return this.withLock(async () => {
       const batches = batchUids(uids)
       if (batches.length === 0) return []
-      const results: MailHeader[] = []
+      const byUid = new Map<number, MailHeader>()
 
       for (const batch of batches) {
         const expected = new Set(batch)
@@ -912,20 +1016,20 @@ export class ImapClient {
               `IMAP header literal exceeded ${MAX_HEADER_BYTES} bytes`
             )
           }
-          results.push(parseEmailHeader(attrs.headerBytes, attrs.uid))
+          byUid.set(attrs.uid, parseEmailHeader(attrs.headerBytes, attrs.uid))
         }
       }
 
-      return results.sort((a, b) => a.uid - b.uid)
+      return Array.from(byUid.values()).sort((a, b) => a.uid - b.uid)
     })
   }
 
-  /** Fetch pre-screen summaries including INTERNALDATE, RFC822.SIZE, BODYSTRUCTURE, and key headers. */
+  /** Fetch pre-screen summaries aggregated per UID while ignoring unrelated flag-only FETCH updates. */
   async fetchSummaries(uids: readonly number[]): Promise<MailSummary[]> {
     return this.withLock(async () => {
       const batches = batchUids(uids)
       if (batches.length === 0) return []
-      const results: MailSummary[] = []
+      const byUid = new Map<number, MailSummary>()
 
       for (const batch of batches) {
         const expected = new Set(batch)
@@ -941,6 +1045,15 @@ export class ImapClient {
           if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
           const attrs = parseFetchFrame(frame.segments)
           if (!attrs || attrs.uid === null || !expected.has(attrs.uid)) continue
+
+          const hasSummaryData =
+            attrs.headerBytes !== null ||
+            attrs.internalDate !== null ||
+            attrs.sizeBytes !== null ||
+            attrs.bodyStructure.structureStatus === 'available' ||
+            attrs.bodyStructure.parts.length > 0
+          if (!hasSummaryData) continue
+
           if (attrs.headerBytes && attrs.headerBytes.length > MAX_HEADER_BYTES) {
             throw new ImapError(
               'protocol_limit',
@@ -948,22 +1061,29 @@ export class ImapClient {
             )
           }
           const header = attrs.headerBytes ? parseEmailHeader(attrs.headerBytes, attrs.uid) : null
-          results.push({
+          const prev = byUid.get(attrs.uid)
+          byUid.set(attrs.uid, {
             uid: attrs.uid,
-            messageId: header?.messageId || null,
-            subject: header?.subject ?? '',
-            fromName: header?.fromName ?? '',
-            fromAddress: header?.fromAddress ?? '',
-            headerDate: header?.date || null,
-            internalDate: attrs.internalDate,
-            sizeBytes: attrs.sizeBytes,
-            structureStatus: attrs.bodyStructure.structureStatus,
-            parts: attrs.bodyStructure.parts
+            messageId: header ? (header.messageId || null) : (prev?.messageId ?? null),
+            subject: header ? header.subject : (prev?.subject ?? ''),
+            fromName: header ? header.fromName : (prev?.fromName ?? ''),
+            fromAddress: header ? header.fromAddress : (prev?.fromAddress ?? ''),
+            headerDate: header ? (header.date || null) : (prev?.headerDate ?? null),
+            internalDate: attrs.internalDate ?? prev?.internalDate ?? null,
+            sizeBytes: attrs.sizeBytes ?? prev?.sizeBytes ?? null,
+            structureStatus:
+              attrs.bodyStructure.structureStatus === 'available'
+                ? 'available'
+                : (prev?.structureStatus ?? 'unknown'),
+            parts:
+              attrs.bodyStructure.structureStatus === 'available'
+                ? attrs.bodyStructure.parts
+                : (prev?.parts ?? [])
           })
         }
       }
 
-      return results.sort((a, b) => a.uid - b.uid)
+      return Array.from(byUid.values()).sort((a, b) => a.uid - b.uid)
     })
   }
 
@@ -1096,79 +1216,105 @@ export class ImapClient {
       const tag = this.nextTag()
       await this.writeRaw(`${tag} IDLE\r\n`)
 
-      let first: ParsedFrame
-      try {
-        first = await this.readNextFrame(this.commandTimeoutMs, signal)
-      } catch (err) {
-        if (signal.aborted) {
-          this.destroy()
-          return 'aborted'
+      // Consume legitimate untagged mailbox updates arriving before the `+ idling` continuation.
+      let sawNewMailDuringInit = false
+      const initDeadline = Date.now() + this.commandTimeoutMs
+      let initFrames = 0
+      while (true) {
+        const remaining = initDeadline - Date.now()
+        if (remaining <= 0 || initFrames >= MAX_IDLE_INIT_FRAMES) {
+          throw new ImapError('timeout', 'Timed out waiting for IDLE continuation')
         }
-        throw err
-      }
-      if (!first.line.startsWith('+')) {
-        const upper = first.line.toUpperCase()
+        let frame: ParsedFrame
+        try {
+          frame = await this.readNextFrame(remaining, signal)
+        } catch (err) {
+          if (signal.aborted) {
+            this.destroy()
+            return 'aborted'
+          }
+          throw err
+        }
+        initFrames += 1
+        if (frame.line.startsWith('+')) {
+          break
+        }
+        const upper = frame.line.toUpperCase()
         if (upper.startsWith(`${tag} BAD`) || upper.startsWith(`${tag} NO`)) {
-          throw new ImapError('command_rejected', `IDLE rejected: ${first.line}`)
+          throw new ImapError('command_rejected', `IDLE rejected: ${frame.line}`)
         }
-        throw new ImapError('protocol_limit', `Unexpected IDLE response: ${first.line}`)
+        if (/^\*\s+BYE\b/i.test(frame.line)) {
+          throw new ImapError('connection_closed', `Server closed connection before IDLE: ${frame.line}`)
+        }
+        if (/^\*\s+\d+\s+(EXISTS|RECENT)\b/i.test(frame.line)) {
+          sawNewMailDuringInit = true
+          continue
+        }
+        if (
+          /^\*\s+(?:\d+\s+(?:EXPUNGE|FETCH)|OK|NO|BAD|FLAGS|LIST|STATUS)\b/i.test(frame.line)
+        ) {
+          continue
+        }
+        throw new ImapError('protocol_limit', `Unexpected IDLE response: ${frame.line}`)
       }
 
-      const pumpAbort = new AbortController()
-      let reason: ImapIdleResult = 'timeout'
-      let abortListener: (() => void) | null = null
-      let timer: ReturnType<typeof setTimeout> | null = null
+      let reason: ImapIdleResult = sawNewMailDuringInit ? 'new_mail' : 'timeout'
+      if (!sawNewMailDuringInit) {
+        const pumpAbort = new AbortController()
+        let abortListener: (() => void) | null = null
+        let timer: ReturnType<typeof setTimeout> | null = null
 
-      try {
-        reason = await new Promise<ImapIdleResult>((resolve, reject) => {
-          let finished = false
-          const finish = (outcome: ImapIdleResult) => {
-            if (finished) return
-            finished = true
-            pumpAbort.abort()
-            resolve(outcome)
-          }
-          const fail = (err: Error) => {
-            if (finished) return
-            finished = true
-            pumpAbort.abort()
-            reject(err)
-          }
-
-          timer = setTimeout(() => finish('timeout'), timeoutMs)
-          abortListener = () => finish('aborted')
-          signal.addEventListener('abort', abortListener, { once: true })
-
-          const pump = async () => {
-            try {
-              while (!finished) {
-                const frame = await this.readNextFrame(timeoutMs + 30_000, pumpAbort.signal)
-                if (finished) return
-                if (/^\*\s+\d+\s+(EXISTS|RECENT)\b/i.test(frame.line)) {
-                  finish('new_mail')
-                  return
-                }
-                if (/^\*\s+BYE\b/i.test(frame.line)) {
-                  fail(
-                    new ImapError(
-                      'connection_closed',
-                      `Server closed connection during IDLE: ${frame.line}`
-                    )
-                  )
-                  return
-                }
-              }
-            } catch (err) {
-              if (pumpAbort.signal.aborted || finished) return
-              fail(err instanceof Error ? err : new Error(String(err)))
+        try {
+          reason = await new Promise<ImapIdleResult>((resolve, reject) => {
+            let finished = false
+            const finish = (outcome: ImapIdleResult) => {
+              if (finished) return
+              finished = true
+              pumpAbort.abort()
+              resolve(outcome)
             }
-          }
-          void pump()
-        })
-      } finally {
-        pumpAbort.abort()
-        if (timer) clearTimeout(timer)
-        if (abortListener) signal.removeEventListener('abort', abortListener)
+            const fail = (err: Error) => {
+              if (finished) return
+              finished = true
+              pumpAbort.abort()
+              reject(err)
+            }
+
+            timer = setTimeout(() => finish('timeout'), timeoutMs)
+            abortListener = () => finish('aborted')
+            signal.addEventListener('abort', abortListener, { once: true })
+
+            const pump = async () => {
+              try {
+                while (!finished) {
+                  const frame = await this.readNextFrame(timeoutMs + 30_000, pumpAbort.signal)
+                  if (finished) return
+                  if (/^\*\s+\d+\s+(EXISTS|RECENT)\b/i.test(frame.line)) {
+                    finish('new_mail')
+                    return
+                  }
+                  if (/^\*\s+BYE\b/i.test(frame.line)) {
+                    fail(
+                      new ImapError(
+                        'connection_closed',
+                        `Server closed connection during IDLE: ${frame.line}`
+                      )
+                    )
+                    return
+                  }
+                }
+              } catch (err) {
+                if (pumpAbort.signal.aborted || finished) return
+                fail(err instanceof Error ? err : new Error(String(err)))
+              }
+            }
+            void pump()
+          })
+        } finally {
+          pumpAbort.abort()
+          if (timer) clearTimeout(timer)
+          if (abortListener) signal.removeEventListener('abort', abortListener)
+        }
       }
 
       await this.writeRaw('DONE\r\n')
@@ -1308,8 +1454,36 @@ export class ImapClient {
 
   private async collectTaggedFrames(tag: string, signal?: AbortSignal): Promise<ParsedFrame[]> {
     const collected: ParsedFrame[] = []
+    let frameCount = 0
+    let textBytes = 0
+    const deadline = Date.now() + Math.min(MAX_COMMAND_TOTAL_MS, this.commandTimeoutMs * 2)
+
     while (true) {
-      const frame = await this.readNextFrame(this.commandTimeoutMs, signal)
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        const err = new ImapError('timeout', `IMAP command (${tag}) exceeded total deadline`)
+        this.abortForProtocolLimit(err)
+        throw err
+      }
+      const frame = await this.readNextFrame(Math.min(this.commandTimeoutMs, remaining), signal)
+      frameCount += 1
+      textBytes += frame.line.length
+      if (frameCount > MAX_COMMAND_FRAMES) {
+        const err = new ImapError(
+          'protocol_limit',
+          `IMAP command (${tag}) exceeded max frame count (${MAX_COMMAND_FRAMES})`
+        )
+        this.abortForProtocolLimit(err)
+        throw err
+      }
+      if (textBytes > MAX_COMMAND_TEXT_BYTES) {
+        const err = new ImapError(
+          'protocol_limit',
+          `IMAP command (${tag}) exceeded max text bytes (${MAX_COMMAND_TEXT_BYTES})`
+        )
+        this.abortForProtocolLimit(err)
+        throw err
+      }
       collected.push(frame)
 
       if (frame.line.startsWith(`${tag} `)) {
@@ -1498,8 +1672,11 @@ export class ImapClient {
           return
         }
 
-        const contextParts = [...this.currentLineParts.slice(0, -1), prefix]
-        const kind = detectLiteralKind(contextParts)
+        const prevLine =
+          prefix.trim().length === 0 && this.currentLineParts.length >= 2
+            ? this.currentLineParts[this.currentLineParts.length - 2].slice(-128)
+            : ''
+        const kind = detectLiteralKind(prevLine ? `${prevLine}${prefix}` : prefix)
         const perLiteralLimit =
           kind === 'body'
             ? this.maxMessageBytes

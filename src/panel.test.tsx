@@ -107,6 +107,86 @@ test('shows unavailable warning and switches preset fields cleanly', async () =>
   await view.unmount()
 })
 
+test('does not let slow diagnostic response overwrite newer pushed snapshot', async () => {
+  let viewRef: Awaited<ReturnType<typeof mount>> | null = null
+  const host = mockHost({
+    requests: {
+      'router.getSnapshot': () => baseSnapshot('os-keyring'),
+      'router.checkProtection': () => ({ status: 'os-keyring' }),
+      'router.testConnection': async () => {
+        // Trigger a newer pushed snapshot without awaiting settled(), then return the stale response.
+        void viewRef?.post('router.snapshotChanged', {
+          ...baseSnapshot('os-keyring'),
+          lastDiagnostic: {
+            ok: true,
+            host: 'imap.example.invalid',
+            port: 993,
+            tlsMode: 'tls',
+            folder: 'INBOX',
+            latencyMs: 50,
+            exists: 1,
+            uidValidity: 10,
+            uidNext: 11,
+            idleSupported: true,
+            recommendedMode: 'idle',
+            recommendedModeReason: 'new',
+            idHandshake: { attempted: false, status: 'skipped', detail: null },
+            dateRangeMatchCount: null,
+            previews: [
+              {
+                uid: 10,
+                subject: '最新推送摘要',
+                fromAddress: 'sender@example.invalid',
+                headerDate: null,
+                internalDate: null,
+                sizeBytes: 100,
+                structureStatus: 'available',
+                attachmentCount: 0
+              }
+            ],
+            errorCode: null,
+            error: null,
+            testedAt: '2026-12-15T10:01:00.000Z'
+          }
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return {
+          ok: false,
+          host: 'imap.163.com',
+          port: 993,
+          tlsMode: 'tls',
+          folder: 'INBOX',
+          latencyMs: 900,
+          exists: null,
+          uidValidity: null,
+          uidNext: null,
+          idleSupported: null,
+          recommendedMode: null,
+          recommendedModeReason: null,
+          idHandshake: { attempted: false, status: 'skipped', detail: null },
+          dateRangeMatchCount: null,
+          previews: [],
+          errorCode: 'timeout',
+          error: 'stale failure',
+          testedAt: '2026-12-15T10:00:00.000Z'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  viewRef = view
+  await view.type({ label: '用户名 / 邮箱' }, 'user@example.invalid', { replace: true })
+  await view.type({ label: '授权码 / 密码' }, 'temp-pass', { replace: true })
+  await view.press({ text: '执行只读诊断' })
+
+  assert.ok(view.find({ label: '最新推送摘要' }))
+  assert.equal(view.find({ text: /stale failure/ }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
 test('validates required diagnostic fields and clears password when request fails', async () => {
   const host = mockHost({
     requests: {

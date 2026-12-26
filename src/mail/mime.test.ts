@@ -72,6 +72,24 @@ test('parses From address with RFC 2047 display name and bare address', () => {
     `=?UTF-8?Q?=3Cfake@example.invalid=3E?= <real@example.invalid>`
   )
   assert.equal(encodedSpoof.address, 'real@example.invalid')
+
+  const trailingCommentSpoof = parseAddressHeader(
+    'Sender <sender@example.invalid> (ref <alias@example.invalid>)'
+  )
+  assert.equal(trailingCommentSpoof.address, 'sender@example.invalid')
+  assert.equal(trailingCommentSpoof.name, 'Sender')
+
+  const bareWithComment = parseAddressHeader('sender@example.invalid (Sender Name)')
+  assert.equal(bareWithComment.address, 'sender@example.invalid')
+  assert.equal(bareWithComment.name, 'Sender Name')
+
+  const nestedComment = parseAddressHeader(
+    'Sender (outer (nested <bad@example.invalid>)) <real@example.invalid>'
+  )
+  assert.equal(nestedComment.address, 'real@example.invalid')
+
+  const ambiguous = parseAddressHeader('<a@example.invalid>, <b@example.invalid>')
+  assert.equal(ambiguous.address, '')
 })
 
 test('separates plainText, html, searchableText, inlineParts, and attachments', () => {

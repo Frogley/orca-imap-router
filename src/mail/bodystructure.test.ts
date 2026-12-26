@@ -86,6 +86,22 @@ test('parses message/rfc822 nested body structures and skips unknown extensions'
   assert.equal(res.parts[1].contentType, 'text/plain')
 })
 
+test('numbers multipart children inside message/rfc822 without an extra .1 level', () => {
+  const input =
+    '("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 600 ' +
+    '("Mon, 1 Dec 2026 00:00:00 +0000" "Sub" NIL NIL NIL NIL NIL NIL NIL NIL) ' +
+    '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 100 3 NIL NIL NIL) ' +
+    '("APPLICATION" "PDF" ("NAME" "inner.pdf") NIL NIL "BASE64" 200 NIL NIL NIL NIL) "MIXED" ("BOUNDARY" "b") NIL NIL) ' +
+    '10 NIL NIL NIL NIL)'
+
+  const res = parseBodyStructure(input)
+  assert.equal(res.structureStatus, 'available')
+  assert.deepEqual(
+    res.parts.map((p) => p.partId),
+    ['1', '1.1', '1.2']
+  )
+})
+
 test('degrades cleanly to unknown on malformed, too-deep, or too-many-parts structures', () => {
   assert.equal(parseBodyStructure('(BROKEN').structureStatus, 'unknown')
   assert.equal(parseBodyStructure('').structureStatus, 'unknown')

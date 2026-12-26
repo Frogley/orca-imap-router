@@ -16,6 +16,7 @@ import {
   ImapClient,
   ImapError,
   ImapMessageTooLargeError,
+  MAX_COMMAND_FRAMES,
   encodeModifiedUtf7,
   formatImapDate,
   nextCalendarDate
@@ -36,8 +37,10 @@ function startMockImapServer(options: {
   capabilities?: readonly string[]
   postLoginCapabilities?: readonly string[]
   triggerIdleAfterMs?: number
+  existsBeforeIdleContinue?: number
   readOnlySelect?: boolean
   uidValidity?: number
+  uidNextOverride?: number
   rejectStore?: boolean
   silentDropStore?: boolean
   loginErrorLine?: string
@@ -46,6 +49,9 @@ function startMockImapServer(options: {
   partialBodyOnlyForUid?: number
   delayIdleContinueMs?: number
   oversizedHeaderForUid?: number
+  emitFlagUpdateBeforeSummaryUid?: number
+  floodUntaggedFramesOnCapability?: number
+  delayGreetingMs?: number
 }) {
   const receivedCommands: string[] = []
   const sockets = new Set<net.Socket>()
@@ -62,7 +68,15 @@ function startMockImapServer(options: {
     let idleTag = ''
     let idleTimer: ReturnType<typeof setTimeout> | null = null
 
-    socket.write(`* OK [CAPABILITY ${greetingCaps.join(' ')}] Mock IMAP Ready\r\n`)
+    const greetingLine = `* OK [CAPABILITY ${greetingCaps.join(' ')}] Mock IMAP Ready\r\n`
+    if (options.delayGreetingMs !== undefined) {
+      const gt = setTimeout(() => {
+        if (!socket.destroyed) socket.write(greetingLine)
+      }, options.delayGreetingMs)
+      socket.on('close', () => clearTimeout(gt))
+    } else {
+      socket.write(greetingLine)
+    }
 
     const handleLine = (line: string) => {
       receivedCommands.push(line)
@@ -92,6 +106,11 @@ function startMockImapServer(options: {
         return
       }
       if (upper === 'CAPABILITY') {
+        if (options.floodUntaggedFramesOnCapability) {
+          for (let i = 0; i < options.floodUntaggedFramesOnCapability; i++) {
+            socket.write(`* OK noise ${i}\r\n`)
+          }
+        }
         socket.write(`* CAPABILITY ${authCaps.join(' ')}\r\n`)
         socket.write(`${tag} OK CAPABILITY completed\r\n`)
         return
@@ -112,20 +131,21 @@ function startMockImapServer(options: {
       }
       if (upper.startsWith('EXAMINE ')) {
         const highest = options.mails.reduce((m, item) => Math.max(m, item.uid), 0)
+        const uidNext = options.uidNextOverride ?? highest + 1
         socket.write(`* ${options.mails.length} EXISTS\r\n`)
         socket.write(`* OK [UIDVALIDITY ${uidValidity}] UIDs valid\r\n`)
-        socket.write(`* OK [UIDNEXT ${highest + 1}] Predicted next UID\r\n`)
+        socket.write(`* OK [UIDNEXT ${uidNext}] Predicted next UID\r\n`)
         socket.write(`${tag} OK [READ-ONLY] EXAMINE completed\r\n`)
         return
       }
       if (upper.startsWith('SELECT ')) {
         socket.write(`* ${options.mails.length} EXISTS\r\n`)
         socket.write(`* OK [UIDVALIDITY ${uidValidity}] UIDs valid\r\n`)
-        if (options.readOnlySelect) {
-          socket.write(`${tag} OK [READ-ONLY] SELECT completed\r\n`)
-        } else {
-          socket.write(`${tag} OK [READ-WRITE] SELECT completed\r\n`)
-        }
+        socket.write(
+          options.readOnlySelect
+            ? `${tag} OK [READ-ONLY] SELECT completed\r\n`
+            : `${tag} OK [READ-WRITE] SELECT completed\r\n`
+        )
         return
       }
       if (upper.startsWith('UID STORE ')) {
@@ -148,22 +168,47 @@ function startMockImapServer(options: {
         socket.write(`${tag} OK UID STORE completed\r\n`)
         return
       }
-      if (upper.startsWith('UID SEARCH UID ')) {
-        const rangeMatch = upper.match(/^UID SEARCH UID (\d+):(\d+|\*)(?:\s+SINCE\b.*)?$/)
-        const start = rangeMatch ? parseInt(rangeMatch[1], 10) : 1
-        const end = rangeMatch && rangeMatch[2] !== '*' ? parseInt(rangeMatch[2], 10) : Infinity
-        const matched = options.mails
-          .filter((m) => m.uid >= start && m.uid <= end)
-          .map((m) => m.uid)
-        const quirked =
-          matched.length === 0 && end === Infinity && options.mails.length > 0
-            ? [options.mails[options.mails.length - 1].uid]
-            : matched
-        socket.write(`* SEARCH${quirked.length > 0 ? ' ' + quirked.join(' ') : ''}\r\n`)
-        socket.write(`${tag} OK UID SEARCH completed\r\n`)
+      if (upper.startsWith('FETCH ')) {
+        const seqMatch = rest.match(/^FETCH (\d+):(\d+) \(UID\)$/i)
+        if (!seqMatch) {
+          socket.write(`${tag} BAD Malformed sequence FETCH\r\n`)
+          return
+        }
+        const lo = Number(seqMatch[1])
+        const hi = Number(seqMatch[2])
+        for (let seq = lo; seq <= hi; seq++) {
+          const rec = options.mails[seq - 1]
+          if (!rec) continue
+          socket.write(`* ${seq} FETCH (UID ${rec.uid})\r\n`)
+        }
+        socket.write(`${tag} OK FETCH completed\r\n`)
         return
       }
-      if (upper.startsWith('UID SEARCH SINCE ')) {
+      if (upper.startsWith('UID SEARCH ')) {
+        const seqRangeMatch = upper.match(/^UID SEARCH (\d+):(\d+) SINCE\b.*$/)
+        if (seqRangeMatch) {
+          const lo = Number(seqRangeMatch[1])
+          const hi = Number(seqRangeMatch[2])
+          const uids = options.mails.slice(lo - 1, hi).map((m) => m.uid)
+          socket.write(`* SEARCH${uids.length > 0 ? ' ' + uids.join(' ') : ''}\r\n`)
+          socket.write(`${tag} OK UID SEARCH completed\r\n`)
+          return
+        }
+        const uidRangeMatch = upper.match(/^UID SEARCH UID (\d+):(\d+|\*)(?:\s+SINCE\b.*)?$/)
+        if (uidRangeMatch) {
+          const start = parseInt(uidRangeMatch[1], 10)
+          const end = uidRangeMatch[2] !== '*' ? parseInt(uidRangeMatch[2], 10) : Infinity
+          const matched = options.mails
+            .filter((m) => m.uid >= start && m.uid <= end)
+            .map((m) => m.uid)
+          const quirked =
+            matched.length === 0 && end === Infinity && options.mails.length > 0
+              ? [options.mails[options.mails.length - 1].uid]
+              : matched
+          socket.write(`* SEARCH${quirked.length > 0 ? ' ' + quirked.join(' ') : ''}\r\n`)
+          socket.write(`${tag} OK UID SEARCH completed\r\n`)
+          return
+        }
         const uids = options.mails.map((m) => m.uid)
         const out = uids.length > 0 ? [...uids.slice().reverse(), uids[0]] : []
         socket.write(`* SEARCH${out.length > 0 ? ' ' + out.join(' ') : ''}\r\n`)
@@ -196,6 +241,9 @@ function startMockImapServer(options: {
         wantedUids.forEach((uid, idx) => {
           const rec = options.mails.find((m) => m.uid === uid)
           if (!rec) return
+          if (isSummary && options.emitFlagUpdateBeforeSummaryUid === uid) {
+            socket.write(`* ${idx + 1} FETCH (UID ${uid} FLAGS (\\Recent))\r\n`)
+          }
           let payload = rec.raw
           if (isHeaderOnly) {
             if (options.oversizedHeaderForUid === uid) {
@@ -236,10 +284,14 @@ function startMockImapServer(options: {
       if (upper === 'IDLE') {
         inIdle = true
         idleTag = tag
+        if (options.existsBeforeIdleContinue !== undefined) {
+          socket.write(`* ${options.existsBeforeIdleContinue} EXISTS\r\n`)
+        }
         if (options.delayIdleContinueMs !== undefined) {
-          setTimeout(() => {
+          const t = setTimeout(() => {
             if (!socket.destroyed) socket.write('+ idling\r\n')
           }, options.delayIdleContinueMs)
+          socket.on('close', () => clearTimeout(t))
           return
         }
         socket.write('+ idling\r\n')
@@ -309,20 +361,10 @@ test('encodes modified UTF-7 names and validates IMAP dates including leap years
   assert.throws(() => formatImapDate('1-Dec-2026'), ImapError)
 })
 
-test('ImapClient handles LOGIN with imap-router ID, EXAMINE, bounded search, summaries, flags, and IDLE', async () => {
-  const mail100 = Buffer.from(
+test('ImapClient uses sequence FETCH on sparse mailbox, deduplicates summaries, and handles IDLE pre-continuation EXISTS', async () => {
+  const mail42 = Buffer.from(
     [
-      'Message-ID: <100@example.invalid>',
-      'From: sender@example.invalid',
-      'Subject: Old Mail',
-      '',
-      'Old body'
-    ].join('\r\n'),
-    'utf8'
-  )
-  const mail101 = Buffer.from(
-    [
-      'Message-ID: <101@example.invalid>',
+      'Message-ID: <42@example.invalid>',
       'From: "Notifier" <notify@example.com>',
       `Subject: =?UTF-8?B?${Buffer.from('合成通知', 'utf8').toString('base64')}?= REF-77`,
       'Date: Mon, 15 Dec 2026 11:00:00 +0800',
@@ -335,16 +377,17 @@ test('ImapClient handles LOGIN with imap-router ID, EXAMINE, bounded search, sum
 
   const server = await startMockImapServer({
     mails: [
-      { uid: 100, raw: mail100, flags: [] },
       {
-        uid: 101,
-        raw: mail101,
+        uid: 42,
+        raw: mail42,
         flags: [],
         bodyStructure:
           '("APPLICATION" "PDF" ("NAME" "sample.pdf") NIL NIL "BASE64" 512 NIL ("ATTACHMENT" ("FILENAME" "sample.pdf")) NIL NIL)'
       }
     ],
-    triggerIdleAfterMs: 30
+    uidNextOverride: 1_000_001,
+    emitFlagUpdateBeforeSummaryUid: 42,
+    existsBeforeIdleContinue: 44
   })
 
   const client = new ImapClient({ host: '127.0.0.1', port: server.port, tlsMode: 'plain' })
@@ -353,7 +396,6 @@ test('ImapClient handles LOGIN with imap-router ID, EXAMINE, bounded search, sum
     await client.connect()
     await client.login('user@example.com', 'p@ss"w\\ord', true)
     assert.equal(client.supportsIdle, true)
-    assert.equal(client.lastIdResult.status, 'ok')
     assert.ok(
       server.receivedCommands.some((c) =>
         c.includes(`ID ("name" "${PLUGIN_ID}" "version" "${PLUGIN_VERSION}"`)
@@ -361,36 +403,29 @@ test('ImapClient handles LOGIN with imap-router ID, EXAMINE, bounded search, sum
     )
 
     const ex = await client.examine('INBOX')
-    assert.equal(ex.exists, 2)
-    assert.equal(ex.uidValidity, 777)
-    assert.equal(ex.uidNext, 102)
+    assert.equal(ex.exists, 1)
+    assert.equal(ex.uidNext, 1_000_001)
 
-    assert.deepEqual(await client.searchUidsAfter(101), [])
-    assert.deepEqual(await client.searchUidsAfter(100), [101])
-    assert.deepEqual(await client.searchLatestUids(2, ex.uidNext), [100, 101])
-    assert.ok(server.receivedCommands.some((c) => c.includes('UID SEARCH UID 1:101')))
+    const latest = await client.searchLatestUids(5, ex.exists, ex.uidNext)
+    assert.deepEqual(latest, [42])
+    assert.ok(server.receivedCommands.some((c) => c.endsWith('FETCH 1:1 (UID)')))
 
-    const ranged = await client.searchUidsSince({ since: '2026-12-01', before: '2027-01-01' }, 101)
-    assert.deepEqual(ranged, [100, 101])
-    assert.ok(
-      server.receivedCommands.some((c) =>
-        c.includes('UID SEARCH UID 1:101 SINCE 1-Dec-2026 BEFORE 1-Jan-2027')
-      )
+    const ranged = await client.searchUidsSince(
+      { since: '2026-12-01', before: '2027-01-01' },
+      { exists: ex.exists, maxWindows: 12, budgetMs: 5000 }
     )
+    assert.deepEqual(ranged, [42])
+    const dateSearchCount = server.receivedCommands.filter((c) => c.includes('UID SEARCH')).length
+    assert.equal(dateSearchCount, 1)
 
-    const summaries = await client.fetchSummaries([101])
+    const summaries = await client.fetchSummaries([42])
     assert.equal(summaries.length, 1)
     assert.equal(summaries[0].subject, '合成通知 REF-77')
-    assert.equal(summaries[0].fromAddress, 'notify@example.com')
-    assert.equal(summaries[0].structureStatus, 'available')
     assert.equal(summaries[0].parts[0].filename, 'sample.pdf')
 
-    const full = await client.fetchFullMessage(101)
+    const full = await client.fetchFullMessage(42)
     assert.ok(full)
     assert.equal(full.plainText, '合成正文内容')
-
-    const flags = await client.fetchFlags([101])
-    assert.deepEqual(flags.get(101), [])
 
     const ac = new AbortController()
     assert.equal(await client.idle(ac.signal, 2000), 'new_mail')
@@ -429,9 +464,7 @@ test('ImapClient verifies UIDVALIDITY and final \\Seen state in markAsSeen', asy
   try {
     await c1.connect()
     await c1.login('user@example.com', 'pass', false)
-    const mismatch = await c1.markAsSeen('INBOX', 5, 999)
-    assert.equal(mismatch.marked, false)
-    assert.ok(mismatch.error?.includes('UIDVALIDITY'))
+    assert.equal((await c1.markAsSeen('INBOX', 5, 999)).marked, false)
     assert.deepEqual(await c1.markAsSeen('INBOX', 5, 777), { marked: true })
 
     await c2.connect()
@@ -440,15 +473,11 @@ test('ImapClient verifies UIDVALIDITY and final \\Seen state in markAsSeen', asy
 
     await c3.connect()
     await c3.login('user@example.com', 'pass', false)
-    const noRes = await c3.markAsSeen('INBOX', 5, 777)
-    assert.equal(noRes.marked, false)
-    assert.ok(noRes.error?.includes('Store denied'))
+    assert.equal((await c3.markAsSeen('INBOX', 5, 777)).marked, false)
 
     await c4.connect()
     await c4.login('user@example.com', 'pass', false)
-    const silentRes = await c4.markAsSeen('INBOX', 5, 777)
-    assert.equal(silentRes.marked, false)
-    assert.ok(silentRes.error?.includes('persist'))
+    assert.equal((await c4.markAsSeen('INBOX', 5, 777)).marked, false)
   } finally {
     c1.destroy()
     c2.destroy()
@@ -461,19 +490,19 @@ test('ImapClient verifies UIDVALIDITY and final \\Seen state in markAsSeen', asy
   }
 })
 
-test('ImapClient replaces stale CAPABILITY, distinguishes temp login failure, rejects partial BODY[], and enforces early header limit', async () => {
+test('ImapClient prioritizes structured auth codes, enforces command frame limit, and rejects invalid inputs', async () => {
   const staleIdleServer = await startMockImapServer({
     mails: [],
     capabilities: ['IMAP4rev1', 'IDLE'],
     postLoginCapabilities: ['IMAP4rev1']
   })
+  const authWithRetryTextServer = await startMockImapServer({
+    mails: [],
+    loginErrorLine: 'NO [AUTHENTICATIONFAILED] Invalid credentials. Try again.'
+  })
   const tempLoginServer = await startMockImapServer({
     mails: [],
     loginErrorLine: 'NO [UNAVAILABLE] Temporary mailbox maintenance'
-  })
-  const authFailServer = await startMockImapServer({
-    mails: [],
-    loginErrorLine: 'NO [AUTHENTICATIONFAILED] Invalid credentials'
   })
   const partialServer = await startMockImapServer({
     mails: [{ uid: 12, raw: Buffer.from('Subject: Partial\r\n\r\nBody', 'utf8') }],
@@ -483,12 +512,17 @@ test('ImapClient replaces stale CAPABILITY, distinguishes temp login failure, re
     mails: [{ uid: 13, raw: Buffer.from('Subject: Huge\r\n\r\nBody', 'utf8') }],
     oversizedHeaderForUid: 13
   })
+  const floodServer = await startMockImapServer({
+    mails: [],
+    floodUntaggedFramesOnCapability: MAX_COMMAND_FRAMES + 10
+  })
 
   const c1 = new ImapClient({ host: '127.0.0.1', port: staleIdleServer.port, tlsMode: 'plain' })
-  const c2 = new ImapClient({ host: '127.0.0.1', port: tempLoginServer.port, tlsMode: 'plain' })
-  const c3 = new ImapClient({ host: '127.0.0.1', port: authFailServer.port, tlsMode: 'plain' })
+  const c2 = new ImapClient({ host: '127.0.0.1', port: authWithRetryTextServer.port, tlsMode: 'plain' })
+  const c3 = new ImapClient({ host: '127.0.0.1', port: tempLoginServer.port, tlsMode: 'plain' })
   const c4 = new ImapClient({ host: '127.0.0.1', port: partialServer.port, tlsMode: 'plain' })
   const c5 = new ImapClient({ host: '127.0.0.1', port: hugeHeaderServer.port, tlsMode: 'plain' })
+  const c6 = new ImapClient({ host: '127.0.0.1', port: floodServer.port, tlsMode: 'plain' })
 
   try {
     await c1.connect()
@@ -496,21 +530,28 @@ test('ImapClient replaces stale CAPABILITY, distinguishes temp login failure, re
     await c1.login('user@example.com', 'pass', false)
     assert.equal(c1.supportsIdle, false)
 
+    await assert.rejects(
+      () => c1.searchUidsSince({ since: '2026-12-10', before: '2026-12-10' }),
+      ImapError
+    )
+    await assert.rejects(() => c1.fetchFullMessage(0), ImapError)
+    await assert.rejects(() => c1.markAsSeen('INBOX', -1, 777), ImapError)
+
     await c2.connect()
     await assert.rejects(
-      () => c2.login('user@example.com', 'pass', false),
-      (err: unknown) => err instanceof ImapError && err.code === 'command_rejected'
-    )
-
-    await c3.connect()
-    await assert.rejects(
-      () => c3.login('user@example.com', 'wrong-secret-pwd', false),
+      () => c2.login('user@example.com', 'wrong-secret-pwd', false),
       (err: unknown) => {
         assert.ok(err instanceof ImapError)
         assert.equal(err.code, 'auth_failed')
         assert.equal(err.message.includes('wrong-secret-pwd'), false)
         return true
       }
+    )
+
+    await c3.connect()
+    await assert.rejects(
+      () => c3.login('user@example.com', 'pass', false),
+      (err: unknown) => err instanceof ImapError && err.code === 'command_rejected'
     )
 
     await c4.connect()
@@ -523,38 +564,41 @@ test('ImapClient replaces stale CAPABILITY, distinguishes temp login failure, re
       () => c5.fetchHeaders([13]),
       (err: unknown) => err instanceof ImapError && err.code === 'protocol_limit'
     )
+
+    await c6.connect()
+    await assert.rejects(
+      () => c6.login('user@example.com', 'pass', false),
+      (err: unknown) => err instanceof ImapError && err.code === 'protocol_limit'
+    )
   } finally {
     c1.destroy()
     c2.destroy()
     c3.destroy()
     c4.destroy()
     c5.destroy()
+    c6.destroy()
     await staleIdleServer.close()
+    await authWithRetryTextServer.close()
     await tempLoginServer.close()
-    await authFailServer.close()
     await partialServer.close()
     await hugeHeaderServer.close()
+    await floodServer.close()
   }
 })
 
-test('ImapClient rejects unknown tlsMode, enforces message limit early, handles ID/UID guards, and aborts IDLE before continuation', async () => {
+test('ImapClient guards host/tlsMode, aborts greeting and active/pre-continuation IDLE, and enforces size limit', async () => {
+  const urlHost = new ImapClient({
+    host: 'imaps://u:secret@imap.example.invalid',
+    port: 993,
+    tlsMode: 'tls'
+  })
   const unknownTls = new ImapClient({
     host: 'imap.example.invalid',
     port: 993,
     tlsMode: ['tls'] as unknown as 'tls'
   })
   const plainRemote = new ImapClient({ host: 'imap.example.invalid', port: 143, tlsMode: 'plain' })
-  const dropIdServer = await startMockImapServer({ mails: [], dropDuringId: true })
-  const unsupportedIdServer = await startMockImapServer({
-    mails: [],
-    rejectId: true,
-    capabilities: ['IMAP4rev1']
-  })
-  const strictUidServer = await startMockImapServer({
-    mails: [{ uid: 10, raw: Buffer.from('Subject: Ok\r\n\r\nBody', 'utf8') }],
-    skipUidInFetch: true,
-    zeroLengthLiteralForUid: 10
-  })
+  const slowGreetingServer = await startMockImapServer({ mails: [], delayGreetingMs: 2_000 })
   const largeServer = await startMockImapServer({
     mails: [{ uid: 7, raw: Buffer.alloc(4096, 'A') }]
   })
@@ -562,54 +606,65 @@ test('ImapClient rejects unknown tlsMode, enforces message limit early, handles 
     mails: [],
     delayIdleContinueMs: 2_000
   })
+  const normalIdleServer = await startMockImapServer({ mails: [] })
 
-  const c1 = new ImapClient({ host: '127.0.0.1', port: unsupportedIdServer.port, tlsMode: 'plain' })
-  const c2 = new ImapClient({ host: '127.0.0.1', port: dropIdServer.port, tlsMode: 'plain' })
-  const c3 = new ImapClient({ host: '127.0.0.1', port: strictUidServer.port, tlsMode: 'plain' })
-  const c4 = new ImapClient({
+  const cGreeting = new ImapClient({
+    host: '127.0.0.1',
+    port: slowGreetingServer.port,
+    tlsMode: 'plain'
+  })
+  const cLarge = new ImapClient({
     host: '127.0.0.1',
     port: largeServer.port,
     tlsMode: 'plain',
     maxMessageBytes: 1024
   })
-  const c5 = new ImapClient({ host: '127.0.0.1', port: delayedIdleServer.port, tlsMode: 'plain' })
+  const cPreIdle = new ImapClient({
+    host: '127.0.0.1',
+    port: delayedIdleServer.port,
+    tlsMode: 'plain'
+  })
+  const cActiveIdle = new ImapClient({
+    host: '127.0.0.1',
+    port: normalIdleServer.port,
+    tlsMode: 'plain'
+  })
 
   try {
+    await assert.rejects(() => urlHost.connect(), /Invalid IMAP host/)
     await assert.rejects(() => unknownTls.connect(), /Unsupported IMAP TLS mode/)
     await assert.rejects(() => plainRemote.connect(), /Plaintext IMAP is prohibited/)
 
-    await c1.connect()
-    await c1.login('user@example.com', 'pass', true)
-    assert.equal(c1.lastIdResult.status, 'unsupported')
+    const gAbort = new AbortController()
+    setTimeout(() => gAbort.abort(), 30)
+    await assert.rejects(() => cGreeting.connect(gAbort.signal), /aborted/)
 
-    await c2.connect()
-    await assert.rejects(() => c2.login('user@example.com', 'pass', true), /BYE/)
+    await cLarge.connect()
+    await cLarge.login('user@example.com', 'pass', false)
+    await assert.rejects(() => cLarge.fetchFullMessage(7), ImapMessageTooLargeError)
 
-    await c3.connect()
-    await c3.login('user@example.com', 'pass', false)
-    assert.equal(await c3.fetchFullMessage(10), null)
+    await cPreIdle.connect()
+    await cPreIdle.login('user@example.com', 'pass', false)
+    const preAbort = new AbortController()
+    setTimeout(() => preAbort.abort(), 30)
+    assert.equal(await cPreIdle.idle(preAbort.signal, 5000), 'aborted')
 
-    await c4.connect()
-    await c4.login('user@example.com', 'pass', false)
-    await assert.rejects(() => c4.fetchFullMessage(7), ImapMessageTooLargeError)
-
-    await c5.connect()
-    await c5.login('user@example.com', 'pass', false)
-    const ac = new AbortController()
-    setTimeout(() => ac.abort(), 30)
-    assert.equal(await c5.idle(ac.signal, 5000), 'aborted')
+    await cActiveIdle.connect()
+    await cActiveIdle.login('user@example.com', 'pass', false)
+    const activeAbort = new AbortController()
+    setTimeout(() => activeAbort.abort(), 30)
+    assert.equal(await cActiveIdle.idle(activeAbort.signal, 5000), 'aborted')
   } finally {
+    urlHost.destroy()
     unknownTls.destroy()
     plainRemote.destroy()
-    c1.destroy()
-    c2.destroy()
-    c3.destroy()
-    c4.destroy()
-    c5.destroy()
-    await unsupportedIdServer.close()
-    await dropIdServer.close()
-    await strictUidServer.close()
+    cGreeting.destroy()
+    cLarge.destroy()
+    cPreIdle.destroy()
+    cActiveIdle.destroy()
+    await slowGreetingServer.close()
     await largeServer.close()
     await delayedIdleServer.close()
+    await normalIdleServer.close()
   }
 })

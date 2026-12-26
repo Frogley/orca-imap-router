@@ -1,4 +1,5 @@
 import type { OrcaWorkerApi } from 'orca/worker'
+import { isValidHost } from './contracts.ts'
 import { runReadOnlyDiagnostic } from './diagnostics.ts'
 import {
   PLUGIN_VERSION,
@@ -92,8 +93,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (isCurrent) {
         latestCommittedSeq = seq
         lastDiagnostic = result
+        const loggedHost = isValidHost(result.host) ? result.host : '(invalid-host)'
         orca.log(
-          `diagnostic host=${result.host} port=${result.port} ok=${String(result.ok)} idle=${String(result.idleSupported)}`
+          `diagnostic host=${loggedHost} port=${result.port} ok=${String(result.ok)} idle=${String(result.idleSupported)}`
         )
         orca.panels.post('router.snapshotChanged', buildSnapshot())
       }

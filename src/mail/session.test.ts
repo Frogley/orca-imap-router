@@ -393,6 +393,7 @@ test('retries temporary LOGIN command_rejected failures instead of entering auth
 test('bounds single-folder IDLE by pollIntervalMinutes and switches multi-folder auto mode to polling', async () => {
   const singleAbort = new AbortController()
   const idleTimeouts: number[] = []
+  const fixedNow = Date.parse('2026-12-15T10:00:00.000Z')
 
   const singleManager = new ImapSessionManager(
     {
@@ -407,6 +408,7 @@ test('bounds single-folder IDLE by pollIntervalMinutes and switches multi-folder
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
       createClient: () =>
         createFakeClient({
           supportsIdle: true,

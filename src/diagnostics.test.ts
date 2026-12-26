@@ -215,8 +215,8 @@ test('never echoes schemeless proxy credentials, truncates huge preview fields, 
   const boundedRes = await runReadOnlyDiagnostic(baseInput(), {
     createClient: () =>
       fakeDiagnosticClient({
-        async searchLatestUids(limit, uidNext) {
-          usedLatest = limit === 2 && uidNext === 103
+        async searchLatestUids(limit, exists, uidNext) {
+          usedLatest = limit === 2 && exists === 2 && uidNext === 103
           return [102]
         },
         async searchUidsAfter() {
@@ -245,4 +245,51 @@ test('never echoes schemeless proxy credentials, truncates huge preview fields, 
   assert.equal(usedLatest, true)
   assert.equal(unboundedAfterCalled, false)
   assert.ok((boundedRes.previews[0]?.subject.length ?? 0) <= 256)
+})
+
+test('never echoes credential-bearing IMAP host URLs and enforces 200 KiB result byte budget', async () => {
+  const hostLeakRes = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    host: 'imaps://u:synthetic-host-secret@imap.example.invalid',
+    dateSince: '2026-02-29'
+  })
+  assert.equal(hostLeakRes.ok, false)
+  assert.equal(hostLeakRes.errorCode, 'invalid_input')
+  assert.equal(hostLeakRes.host, '(invalid-host)')
+  assert.equal(JSON.stringify(hostLeakRes).includes('synthetic-host-secret'), false)
+
+  const hugeFolderRes = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    folder: 'F'.repeat(300_000),
+    dateSince: '2026-02-29'
+  })
+  assert.equal(hugeFolderRes.ok, false)
+  assert.ok(Buffer.byteLength(JSON.stringify(hugeFolderRes), 'utf8') <= 200 * 1024)
+
+  let capturedDateOpts: { exists?: number; maxWindows?: number; budgetMs?: number } | undefined
+  let capturedLatestArgs: [number, number | undefined, number | undefined] | null = null
+  await runReadOnlyDiagnostic(
+    { ...baseInput(), dateSince: '2026-12-01' },
+    {
+      createClient: () =>
+        fakeDiagnosticClient({
+          async searchUidsSince(_range, opts) {
+            capturedDateOpts = opts
+            return [101]
+          }
+        })
+    }
+  )
+  assert.deepEqual(capturedDateOpts, { exists: 2, maxWindows: 12, budgetMs: 12_000 })
+
+  await runReadOnlyDiagnostic(baseInput(), {
+    createClient: () =>
+      fakeDiagnosticClient({
+        async searchLatestUids(limit, exists, uidNext) {
+          capturedLatestArgs = [limit, exists, uidNext]
+          return [102]
+        }
+      })
+  })
+  assert.deepEqual(capturedLatestArgs, [2, 2, 103])
 })

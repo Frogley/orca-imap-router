@@ -86,3 +86,29 @@ test('does not leak schemeless proxy credentials in diagnostic snapshot or posts
   assert.equal(JSON.stringify(worker.logs).includes('synthetic-proxy-secret'), false)
   await worker.deactivate()
 })
+
+test('does not leak credential-bearing host URLs in logs, snapshots, or posts', async () => {
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const result = await worker.request('router.testConnection', {
+    preset: '163',
+    host: 'imaps://u:synthetic-host-secret@imap.example.invalid',
+    port: 993,
+    tlsMode: 'tls',
+    username: 'user@example.invalid',
+    password: 'super-secret-password',
+    folder: 'INBOX',
+    sendImapId: true,
+    dateSince: '2026-02-29'
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.host, '(invalid-host)')
+  assert.equal(JSON.stringify(result).includes('synthetic-host-secret'), false)
+  assert.equal(JSON.stringify(worker.posts).includes('synthetic-host-secret'), false)
+  assert.equal(JSON.stringify(worker.logs).includes('synthetic-host-secret'), false)
+  await worker.deactivate()
+})

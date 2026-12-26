@@ -273,10 +273,80 @@ function checkContent(relPath, content) {
   checkImports(relPath, content)
 }
 
+function checkHistoryRange(range) {
+  let diffText = ''
+  try {
+    diffText = execFileSync(
+      'git',
+      ['log', '-p', '--no-color', '--format=@@COMMIT:%H@@', range],
+      { cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+    )
+  } catch (err) {
+    fail(`Unable to inspect git history range "${range}": ${err instanceof Error ? err.message : String(err)}`)
+    return
+  }
+
+  let currentFile = '(history)'
+  const addedLines = []
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice(6)
+      continue
+    }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      addedLines.push({ file: currentFile, text: line.slice(1) })
+    }
+  }
+
+  const localPathPatterns = [
+    new RegExp('/' + 'Users/[^\\s"\'`)]+'),
+    new RegExp('/' + 'home/[^\\s"\'`)]+'),
+    new RegExp('[A-Za-z]:\\\\' + 'Users\\\\[^\\s"\'`)]+')
+  ]
+  const secretPatterns = [
+    new RegExp('-----BEGIN [A-Z0-9 ]*' + 'PRIVATE KEY-----'),
+    new RegExp('\\bgh' + 'p_[A-Za-z0-9]{20,}'),
+    new RegExp('\\bgithub_p' + 'at_[A-Za-z0-9_]{20,}'),
+    new RegExp('\\bs' + 'k-[A-Za-z0-9_-]{20,}')
+  ]
+  const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g
+
+  for (const entry of addedLines) {
+    if (entry.file === 'scripts/check-public.mjs') continue
+    for (const pattern of localPathPatterns) {
+      if (pattern.test(entry.text)) {
+        fail(`History (${range}) ${entry.file} contains a forbidden local user path`)
+      }
+    }
+    for (const pattern of secretPatterns) {
+      if (pattern.test(entry.text)) {
+        fail(`History (${range}) ${entry.file} contains a potential secret literal`)
+      }
+    }
+    emailRe.lastIndex = 0
+    let match
+    while ((match = emailRe.exec(entry.text)) !== null) {
+      const domain = match[1].toLowerCase()
+      if (!isAllowedEmailDomain(domain)) {
+        fail(`History (${range}) ${entry.file} contains non-example email domain "${domain}"`)
+      }
+    }
+  }
+}
+
+const historyFlagIdx = process.argv.indexOf('--history')
+const historyRange =
+  historyFlagIdx >= 0 && process.argv[historyFlagIdx + 1]
+    ? process.argv[historyFlagIdx + 1]
+    : null
+
 checkManifest()
 checkLicenseAndAttribution()
 checkNoPackageManifest()
 checkGitTrackedFiles()
+if (historyRange) {
+  checkHistoryRange(historyRange)
+}
 
 for (const relPath of walkFiles()) {
   const ext = path.extname(relPath)

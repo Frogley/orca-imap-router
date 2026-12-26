@@ -299,17 +299,82 @@ export function hasEmptyConditions(
   return !hasAllowed && !hasBlocked && rule.conditions.length === 0
 }
 
+const ALLOWED_ACCOUNT_KEYS = new Set([
+  'schemaVersion',
+  'id',
+  'label',
+  'enabled',
+  'preset',
+  'host',
+  'port',
+  'tlsMode',
+  'username',
+  'secretRef',
+  'sendImapId',
+  'syncMode',
+  'pollIntervalMinutes',
+  'folders',
+  'proxy'
+])
+const ALLOWED_PROXY_KEYS = new Set(['protocol', 'host', 'port', 'secretRef'])
+const ALLOWED_FOLDER_KEYS = new Set(['id', 'name', 'enabled'])
+
+const IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/
+const DOMAIN_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+
+function isValidIpv4(value: string): boolean {
+  const parts = value.split('.')
+  return parts.length === 4 && parts.every((part) => IPV4_OCTET_RE.test(part))
+}
+
+function isValidIpv6Literal(value: string): boolean {
+  const stripped = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value
+  if (!stripped || !stripped.includes(':') || /[^0-9A-Fa-f:.]/.test(stripped)) return false
+  try {
+    const parsed = new URL(`http://[${stripped}]/`)
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+  } catch {
+    return false
+  }
+}
+
+/** Strict hostname / IP validation rejecting URLs, userinfo, paths, and whitespace. */
+export function isValidHost(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (!value || value.trim() !== value || value.length > 253) return false
+  if (CONTROL_CHAR_RE.test(value) || /\s/.test(value)) return false
+  if (
+    value.includes('://') ||
+    value.includes('@') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('?') ||
+    value.includes('#')
+  ) {
+    return false
+  }
+  if (value.includes(':')) {
+    return isValidIpv6Literal(value)
+  }
+  if (isValidIpv4(value)) return true
+  if (value.includes('..') || value.startsWith('.') || value.endsWith('.')) return false
+  const labels = value.split('.')
+  if (labels.length === 0) return false
+  return labels.every((label) => DOMAIN_LABEL_RE.test(label))
+}
+
 function validateProxyConfig(value: unknown, errors: string[]): ProxyConfig | undefined {
   if (value === undefined) return undefined
   if (!isRecord(value)) {
     errors.push('proxy: must be an object')
     return undefined
   }
+  rejectUnknownKeys(value, ALLOWED_PROXY_KEYS, 'proxy', errors)
   if (!isExactStringIn(value.protocol, VALID_PROXY_PROTOCOLS)) {
     errors.push('proxy.protocol: must be http, https, or socks5')
   }
-  if (!isNonEmptyString(value.host) || CONTROL_CHAR_RE.test(value.host) || /\s/.test(value.host)) {
-    errors.push('proxy.host: must be a valid non-empty host')
+  if (!isValidHost(value.host)) {
+    errors.push('proxy.host: must be a valid hostname or IP without URL or credentials')
   }
   if (!isSafePort(value.port)) {
     errors.push('proxy.port: must be an integer between 1 and 65535')
@@ -332,6 +397,7 @@ function validateFolders(value: unknown, errors: string[]): FolderConfig[] {
       errors.push(`${prefix}: must be an object`)
       return
     }
+    rejectUnknownKeys(item, ALLOWED_FOLDER_KEYS, prefix, errors)
     if (!isNonEmptyString(item.id)) {
       errors.push(`${prefix}.id: must be a non-empty string`)
     } else if (ids.has(item.id)) {
@@ -354,6 +420,7 @@ export function validateAccountConfig(input: unknown): ValidationResult<AccountC
   if (!isRecord(input)) {
     return { ok: false, errors: ['account: must be an object'] }
   }
+  rejectUnknownKeys(input, ALLOWED_ACCOUNT_KEYS, 'account', errors)
   scanForbiddenFields(input, 'account', errors)
   validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
 
@@ -363,8 +430,8 @@ export function validateAccountConfig(input: unknown): ValidationResult<AccountC
   if (!isExactStringIn(input.preset, VALID_PROVIDER_PRESETS)) {
     errors.push('preset: unsupported provider preset')
   }
-  if (!isNonEmptyString(input.host) || CONTROL_CHAR_RE.test(input.host) || /\s/.test(input.host)) {
-    errors.push('host: must be a valid non-empty host')
+  if (!isValidHost(input.host)) {
+    errors.push('host: must be a valid hostname or IP without URL or credentials')
   }
   if (!isSafePort(input.port)) errors.push('port: must be an integer between 1 and 65535')
   if (!isExactStringIn(input.tlsMode, VALID_TLS_MODES)) {
@@ -557,7 +624,11 @@ export function validateArchiveProfile(input: unknown): ValidationResult<Archive
   if (!isNonEmptyString(input.rootDirectory) || CONTROL_CHAR_RE.test(input.rootDirectory)) {
     errors.push('rootDirectory: must be a non-empty directory path')
   }
-  errors.push(...validateSubdirectoryTemplate(String(input.subdirectoryTemplate ?? '')))
+  if (typeof input.subdirectoryTemplate !== 'string') {
+    errors.push('subdirectoryTemplate: must be a string')
+  } else {
+    errors.push(...validateSubdirectoryTemplate(input.subdirectoryTemplate))
+  }
   if (typeof input.extractLinks !== 'boolean') errors.push('extractLinks: must be a boolean')
   if (typeof input.saveInlineParts !== 'boolean') {
     errors.push('saveInlineParts: must be a boolean')
@@ -679,8 +750,8 @@ function validateLinkItem(item: unknown, prefix: string, errors: string[]): void
     return
   }
   rejectUnknownKeys(item, ALLOWED_LINK_KEYS, prefix, errors)
-  if (typeof item.url !== 'string') {
-    errors.push(`${prefix}.url: must be a valid http(s) URL`)
+  if (typeof item.url !== 'string' || !/^https?:\/\//.test(item.url)) {
+    errors.push(`${prefix}.url: must be a valid lowercase http:// or https:// URL`)
   } else {
     try {
       const parsed = new URL(item.url)

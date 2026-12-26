@@ -384,8 +384,11 @@ function walkBodyStructure(
   })
 
   if (contentType === 'message/rfc822' && node.items[8]?.kind === 'list') {
-    const nestedId = `${resolvedPartId}.1`
-    walkBodyStructure(node.items[8], nestedId, depth + 1, parts)
+    const nestedBody = node.items[8]
+    const nestedIsMultipart = nestedBody.items[0]?.kind === 'list'
+    // Multipart children append `.1`, `.2`, ... directly onto `partId`, avoiding an extra `.1` segment.
+    const nestedBaseId = nestedIsMultipart ? resolvedPartId : `${resolvedPartId}.1`
+    walkBodyStructure(nestedBody, nestedBaseId, depth + 1, parts)
   }
 }
 
