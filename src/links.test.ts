@@ -63,9 +63,24 @@ test('R07 preserves indices after Unicode expansion and M11 handles 32,768 unclo
     { url: 'https://example.invalid/x', source: 'html', label: 'Link' }
   ])
 
-  const unclosed = '<a href="x">'.repeat(32_768)
-  const started = Date.now()
-  extractMailLinks({ html: unclosed, maxScanBytes: 1024 * 1024 })
-  const elapsed = Date.now() - started
-  assert.ok(elapsed < 100, `Expected linear scan (<100ms), got ${elapsed}ms`)
+  const nestedRes = extractMailLinks({
+    html: '<a href="https://example.invalid/1"><a href="https://example.invalid/2">Second</a>'
+  })
+  assert.deepEqual(nestedRes.links, [
+    { url: 'https://example.invalid/1', source: 'html' },
+    { url: 'https://example.invalid/2', source: 'html', label: 'Second' }
+  ])
+
+  const unclosedNonHttp = '<a href="x">'.repeat(32_768)
+  const unclosedHttp = '<a href="https://example.invalid/x">'.repeat(32_768)
+  const unclosedBlocks = `${'<script>'.repeat(10_000)}${'<style>'.repeat(10_000)}${'<!--'.repeat(10_000)}`
+  const started = performance.now()
+  const nonHttpRes = extractMailLinks({ html: unclosedNonHttp, maxScanBytes: 1024 * 1024 })
+  const httpRes = extractMailLinks({ html: unclosedHttp, maxScanBytes: 2 * 1024 * 1024 })
+  const blocksRes = extractMailLinks({ html: unclosedBlocks, maxScanBytes: 1024 * 1024 })
+  const elapsed = performance.now() - started
+  assert.equal(nonHttpRes.links.length, 0)
+  assert.equal(httpRes.links.length, 1)
+  assert.equal(blocksRes.links.length, 0)
+  assert.ok(elapsed < 500, `Expected linear scan (<500ms), got ${elapsed.toFixed(2)}ms`)
 })

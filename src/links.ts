@@ -163,17 +163,64 @@ function matchesAsciiInsensitive(text: string, offset: number, literalLower: str
 }
 
 function findAsciiCloseTag(text: string, start: number, end: number, tagLower: string): number {
-  for (let i = start; i <= end - tagLower.length; i++) {
-    if (text.charCodeAt(i) === 60 /* '<' */ && matchesAsciiInsensitive(text, i, tagLower)) {
-      return i
+  const limit = end - tagLower.length
+  let pos = start
+  while (pos <= limit) {
+    const lt = text.indexOf('<', pos)
+    if (lt < 0 || lt > limit) return -1
+    if (matchesAsciiInsensitive(text, lt, tagLower)) {
+      return lt
     }
+    pos = lt + 1
+  }
+  return -1
+}
+
+function isAsciiAnchorStart(text: string, lt: number): boolean {
+  if (lt + 2 >= text.length) return false
+  const ch = text.charCodeAt(lt + 1)
+  if (ch !== 97 /* 'a' */ && ch !== 65 /* 'A' */) return false
+  const next = text.charCodeAt(lt + 2)
+  return (
+    next === 62 /* '>' */ ||
+    next === 47 /* '/' */ ||
+    next === 32 ||
+    next === 9 ||
+    next === 10 ||
+    next === 13
+  )
+}
+
+/**
+ * Finds the matching `</a>` within `[start, end)` without ever crossing another `<a` opening tag
+ * (HTML forbids nested anchors), `<script>`, `<style>`, or comment start.
+ * Because scans stop at the next `<a`, probes across sibling unclosed anchors are strictly disjoint.
+ */
+function findAnchorCloseTag(text: string, start: number, end: number): number {
+  const limit = end - 4
+  let pos = start
+  while (pos <= limit) {
+    const lt = text.indexOf('<', pos)
+    if (lt < 0 || lt > limit) return -1
+    if (matchesAsciiInsensitive(text, lt, '</a>')) {
+      return lt
+    }
+    if (
+      isAsciiAnchorStart(text, lt) ||
+      text.startsWith('<!--', lt) ||
+      matchesAsciiInsensitive(text, lt, '<script') ||
+      matchesAsciiInsensitive(text, lt, '<style')
+    ) {
+      return -1
+    }
+    pos = lt + 1
   }
   return -1
 }
 
 /**
  * Single-pass linear HTML href scanner directly on the raw string (zero full-string toLowerCase()
- * so Unicode expansion like `İ` never shifts indices, and bounded closing-tag windows prevent O(N^2)).
+ * so Unicode expansion like `İ` never shifts indices, and disjoint closing-tag scans prevent re-scanning).
  */
 function scanHtmlHrefsLinear(
   html: string,
@@ -227,9 +274,11 @@ function scanHtmlHrefsLinear(
     const attrs = html.slice(nameEnd, gt)
     const href = extractHrefFromAttrs(attrs)
     if (href) {
-      if (tagName === 'a') {
+      const trimmedHref = href.trim()
+      const isCandidateHttp = trimmedHref.startsWith('http://') || trimmedHref.startsWith('https://')
+      if (isCandidateHttp && tagName === 'a') {
         const searchEnd = Math.min(len, gt + 1 + MAX_ANCHOR_TEXT_SCAN_CHARS)
-        const closeIdx = findAsciiCloseTag(html, gt + 1, searchEnd, '</a>')
+        const closeIdx = findAnchorCloseTag(html, gt + 1, searchEnd)
         if (closeIdx >= 0) {
           const label = extractLabelText(html.slice(gt + 1, closeIdx))
           if (onLink(href, label)) return
@@ -237,7 +286,7 @@ function scanHtmlHrefsLinear(
           continue
         }
       }
-      if (onLink(href)) return
+      if (isCandidateHttp && onLink(href)) return
     }
     pos = gt + 1
   }
