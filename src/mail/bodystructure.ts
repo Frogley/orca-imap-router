@@ -15,6 +15,14 @@ export type MailPartSummary = {
   filename: string | null
   sizeBytes: number | null
   contentId: string | null
+  charset?: string | null
+  encoding?: string | null
+}
+
+export type FetchBodySection = {
+  section: string
+  origin: number | null
+  bytes: Uint8Array
 }
 
 export type BodyStructureResult = {
@@ -34,6 +42,7 @@ export type ParsedFetchAttributes = {
   bodyStructure: BodyStructureResult
   headerBytes: Uint8Array | null
   bodyBytes: Uint8Array | null
+  bodySections?: FetchBodySection[]
 }
 
 type SexpNode =
@@ -358,6 +367,9 @@ function walkBodyStructure(
   const contentType = `${primaryType}/${subType}`
   const bodyParams = parseParamList(node.items[2])
   const contentId = normalizeContentId(nodeAsString(node.items[3]))
+  const rawEncoding = nodeAsString(node.items[5])
+  const encoding = rawEncoding ? rawEncoding.trim().toLowerCase() : null
+  const charset = bodyParams.charset ? bodyParams.charset.trim() : null
   const sizeBytes = nodeAsInt(node.items[6])
 
   let extOffset = 7
@@ -380,7 +392,9 @@ function walkBodyStructure(
     disposition: dispositionInfo.kind,
     filename: decodedFilename || null,
     sizeBytes,
-    contentId
+    contentId,
+    charset,
+    encoding
   })
 
   if (contentType === 'message/rfc822' && node.items[8]?.kind === 'list') {
@@ -452,6 +466,7 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
   let bodyStructure: BodyStructureResult = { structureStatus: 'unknown', parts: [] }
   let headerBytes: Uint8Array | null = null
   let bodyBytes: Uint8Array | null = null
+  const bodySections: FetchBodySection[] = []
   let sawHeaderAttr = false
   let sawBodyAttr = false
 
@@ -526,16 +541,27 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
         parser.restore(cp)
         if (!parser.skipValue()) return null
       }
-      if (attrName === 'BODY[]') {
-        if (sawBodyAttr) return null
-        sawBodyAttr = true
-        bodyBytes = bytes
-      } else if (attrName.endsWith(']') && attrName.startsWith('BODY[HEADER.FIELDS')) {
-        if (sawHeaderAttr) return null
-        sawHeaderAttr = true
-        headerBytes = bytes
+      const sectionMatch = attrName.match(/^BODY\[([^\]]*)\](?:<(\d+)>)?$/)
+      if (sectionMatch) {
+        const section = sectionMatch[1]
+        const origin = sectionMatch[2] !== undefined ? Number(sectionMatch[2]) : null
+        if (section === '' && origin === null) {
+          if (sawBodyAttr) return null
+          sawBodyAttr = true
+          bodyBytes = bytes
+        } else if (section.startsWith('HEADER.FIELDS') && origin === null) {
+          if (sawHeaderAttr) return null
+          sawHeaderAttr = true
+          headerBytes = bytes
+        } else if (bytes !== null) {
+          // Keep partial BODY[]<origin> and specific MIME sections separate from full bodyBytes.
+          bodySections.push({
+            section,
+            origin: origin !== null && Number.isSafeInteger(origin) ? origin : null,
+            bytes
+          })
+        }
       }
-      // Partial responses such as `BODY[]<15>` are intentionally ignored for full-message reads.
       continue
     }
 
@@ -555,6 +581,7 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
     flags,
     bodyStructure,
     headerBytes,
-    bodyBytes
+    bodyBytes,
+    bodySections
   }
 }

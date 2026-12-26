@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   MAX_ATTACHMENT_COUNT,
+  decodeBodyPartBytes,
   decodeBytesWithCharsetResult,
   decodeMimeWords,
   deduplicateFilename,
@@ -369,4 +370,11 @@ test('preserves body text of headerless multipart subparts starting with a blank
   const parsed = parseEmail(raw, 203)
   assert.equal(parsed.complete, true)
   assert.equal(parsed.plainText, 'Plain text without subpart headers')
+})
+
+test('decodeBodyPartBytes decodes base64 and quoted-printable text parts with charset probing', () => {
+  const b64 = Buffer.from(Buffer.from('测试正文', 'utf8').toString('base64'), 'latin1')
+  assert.equal(decodeBodyPartBytes(b64, 'base64', 'utf-8').text, '测试正文')
+  const qp = Buffer.from('hello=20world', 'latin1')
+  assert.equal(decodeBodyPartBytes(qp, 'quoted-printable', 'utf-8').text, 'hello world')
 })

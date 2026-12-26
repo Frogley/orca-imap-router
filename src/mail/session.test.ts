@@ -461,3 +461,63 @@ test('bounds single-folder IDLE by pollIntervalMinutes and switches multi-folder
   assert.equal(multiManager.getSnapshot().effectiveModeReason, 'multi_folder_poll')
   assert.equal(multiManager.getSnapshot().idleFolder, null)
 })
+
+test('enqueueTask interrupts IDLE cleanly, runs serially with generic client, and re-EXAMINEs before resuming', async () => {
+  const events: string[] = []
+  let enterCount = 0
+  let resolveSecondIdle!: () => void
+  const secondIdleEntered = new Promise<void>((resolve) => {
+    resolveSecondIdle = resolve
+  })
+
+  type CustomClient = ImapSessionClientLike & { customTag: string }
+  const manager = new ImapSessionManager<CustomClient>(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'auto',
+      pollIntervalMinutes: 5,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () => ({
+        customTag: 'ok',
+        supportsIdle: true,
+        async connect() {},
+        async login() {},
+        async examine(folder) {
+          events.push(`examine:${folder}`)
+          return { folder, exists: 0, uidValidity: 1, uidNext: 1 }
+        },
+        async idle(signal) {
+          enterCount += 1
+          events.push(`idle:${enterCount}`)
+          if (enterCount === 2) resolveSecondIdle()
+          return new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+          })
+        },
+        async close() {},
+        destroy() {}
+      })
+    }
+  )
+
+  const loop = manager.start()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await manager.enqueueTask(async ({ client }) => {
+    events.push(`task:${client.customTag}`)
+  })
+  await secondIdleEntered
+  await manager.stop(500)
+  await loop
+
+  assert.ok(events.includes('idle:1'))
+  assert.ok(events.includes('task:ok'))
+  assert.ok(events.indexOf('task:ok') < events.indexOf('idle:2'))
+  assert.ok(events.lastIndexOf('examine:INBOX') < events.indexOf('idle:2'))
+})

@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { test } from 'node:test'
+import {
+  DefaultOrcaCliClient,
+  OrcaCliError,
+  buildHandoffArgs,
+  type ProcessRunRequest,
+  type ProcessRunResult
+} from './orca-cli.ts'
+
+function makeOkResult(stdout: string): ProcessRunResult {
+  return {
+    exitCode: 0,
+    signal: null,
+    stdout,
+    stderr: '',
+    timedOut: false,
+    outputLimitExceeded: false
+  }
+}
+
+test('parses verified bot list and chat list envelopes, filters remote/closed items, and strips internal fields', async () => {
+  const seenRequests: ProcessRunRequest[] = []
+  const client = new DefaultOrcaCliClient({
+    executable: 'orca',
+    runner: async (req) => {
+      seenRequests.push(req)
+      if (req.args[0] === 'bot' && req.args[1] === 'list') {
+        return makeOkResult(
+          JSON.stringify({
+            id: 'req-1',
+            ok: true,
+            result: {
+              bots: [
+                {
+                  id: 'b-local',
+                  name: 'helper',
+                  agent: 'demo',
+                  paused: false,
+                  linked: false,
+                  specialty: 'secret-specialty',
+                  chats: ['c-1']
+                },
+                {
+                  id: 'b-remote',
+                  name: 'remote-bot',
+                  agent: 'demo',
+                  paused: false,
+                  linked: true,
+                  remote: true
+                },
+                {
+                  id: 'b-unreach',
+                  name: 'offline-bot',
+                  agent: 'demo',
+                  paused: false,
+                  linked: false
+                },
+                {
+                  id: 'b-bad',
+                  name: '',
+                  paused: 'no'
+                }
+              ],
+              unreachable: ['offline-bot']
+            },
+            _meta: { trace: 'hidden' }
+          })
+        )
+      }
+      return makeOkResult(
+        JSON.stringify({
+          id: 'req-2',
+          ok: true,
+          result: {
+            bot: 'helper',
+            chats: [
+              {
+                id: 'chat-open',
+                title: 'Open Chat',
+                lastActivityAt: '2026-12-26T00:00:00Z',
+                lastAsked: 'sensitive-asked',
+                lastSaid: 'sensitive-said',
+                home: true,
+                homeOf: 'helper',
+                self: false,
+                closed: false
+              },
+              {
+                id: 'chat-closed',
+                title: 'Closed Chat',
+                home: false,
+                self: false,
+                closed: true
+              }
+            ]
+          },
+          _meta: { raw: true }
+        })
+      )
+    }
+  })
+
+  const botRes = await client.listBotsWithWarnings()
+  assert.deepEqual(botRes.bots, [
+    { id: 'b-local', name: 'helper', paused: false, linked: false }
+  ])
+  assert.equal('specialty' in botRes.bots[0], false)
+  assert.equal('chats' in botRes.bots[0], false)
+  assert.ok(botRes.warnings.length >= 3)
+
+  const chats = await client.listBotChats('helper')
+  assert.deepEqual(chats, [
+    { id: 'chat-open', title: 'Open Chat', home: true, self: false }
+  ])
+  assert.equal('lastAsked' in chats[0], false)
+  assert.equal('lastSaid' in chats[0], false)
+  assert.equal(seenRequests[1].args[2], '--bot')
+  assert.equal(seenRequests[1].args[3], 'helper')
+})
+
+test('distinguishes empty arrays from malformed envelopes and schema mismatches', async () => {
+  const emptyClient = new DefaultOrcaCliClient({
+    runner: async () =>
+      makeOkResult(JSON.stringify({ id: 'e-1', ok: true, result: { bots: [], unreachable: [] } }))
+  })
+  assert.deepEqual(await emptyClient.listBots(), [])
+
+  const badJsonClient = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult('{not-json')
+  })
+  await assert.rejects(
+    () => badJsonClient.listBots(),
+    (err: unknown) => err instanceof OrcaCliError && err.code === 'cli_invalid_json'
+  )
+
+  const badEnvelopeClient = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult(JSON.stringify({ ok: true, result: { bots: [] } }))
+  })
+  await assert.rejects(
+    () => badEnvelopeClient.listBots(),
+    (err: unknown) => err instanceof OrcaCliError && err.code === 'cli_invalid_envelope'
+  )
+
+  const mismatchClient = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult(JSON.stringify({ id: 'e-2', ok: true, result: { items: [] } }))
+  })
+  await assert.rejects(
+    () => mismatchClient.listBots(),
+    (err: unknown) => err instanceof OrcaCliError && err.code === 'cli_schema_mismatch'
+  )
+})
+
+test('builds non-shell argv for all Bot modes, Session target, and --retry-request', () => {
+  const newArgs = buildHandoffArgs({
+    kind: 'bot',
+    botName: 'helper',
+    chatMode: 'new',
+    subject: 'line1\nline2',
+    body: 'hello'
+  })
+  assert.deepEqual(newArgs, [
+    'orchestration',
+    'send',
+    '--to',
+    'bot:helper',
+    '--type',
+    'handoff',
+    '--chat',
+    'new',
+    '--subject',
+    'line1 line2',
+    '--body-file',
+    '-',
+    '--json'
+  ])
+
+  const homeArgs = buildHandoffArgs({
+    kind: 'bot',
+    botName: 'helper',
+    chatMode: 'home',
+    subject: 'Home Note',
+    body: 'hello'
+  })
+  assert.equal(homeArgs.includes('--chat'), false)
+
+  const existingArgs = buildHandoffArgs({
+    kind: 'bot',
+    botName: 'helper',
+    chatMode: 'existing',
+    chatId: 'chat-42',
+    subject: 'Existing',
+    body: 'hello',
+    retryRequestId: 'req-replay-99'
+  })
+  assert.ok(existingArgs.includes('chat-42'))
+  assert.ok(existingArgs.includes('--retry-request'))
+  assert.ok(existingArgs.includes('req-replay-99'))
+
+  const sessionArgs = buildHandoffArgs({
+    kind: 'session',
+    sessionId: 'sess-123',
+    subject: 'Session',
+    body: 'hello'
+  })
+  assert.equal(sessionArgs[3], 'orca_session_id:sess-123')
+
+  assert.throws(
+    () =>
+      buildHandoffArgs({
+        kind: 'bot',
+        botName: '--inject',
+        chatMode: 'new',
+        subject: 'Bad',
+        body: 'x'
+      }),
+    OrcaCliError
+  )
+})
+
+test('classifies sendHandoff outcomes without trusting exitCode=0 alone', async () => {
+  const accepted = new DefaultOrcaCliClient({
+    runner: async () =>
+      makeOkResult(
+        JSON.stringify({
+          id: 'env-1',
+          ok: true,
+          result: { receiptId: 'rcpt-1', requestId: 'retry-1' }
+        })
+      )
+  })
+  assert.deepEqual(
+    await accepted.sendHandoff({
+      kind: 'bot',
+      botName: 'helper',
+      chatMode: 'home',
+      subject: 'Sub',
+      body: 'Body'
+    }),
+    { status: 'accepted', receiptId: 'rcpt-1', requestId: 'retry-1' }
+  )
+
+  // exitCode 0 with missing result object must be uncertain, NOT accepted.
+  const missingResult = new DefaultOrcaCliClient({
+    runner: async () => makeOkResult(JSON.stringify({ id: 'env-2', ok: true }))
+  })
+  const mRes = await missingResult.sendHandoff({
+    kind: 'session',
+    sessionId: 'sess-1',
+    subject: 'Sub',
+    body: 'Body'
+  })
+  assert.equal(mRes.status, 'uncertain')
+  if (mRes.status === 'uncertain') {
+    assert.equal(mRes.errorCode, 'cli_schema_mismatch')
+  }
+
+  const timedOut = new DefaultOrcaCliClient({
+    runner: async () => ({
+      exitCode: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      timedOut: true,
+      outputLimitExceeded: false
+    })
+  })
+  assert.equal(
+    (await timedOut.sendHandoff({ kind: 'session', sessionId: 's', subject: 'x', body: 'y' })).status,
+    'uncertain'
+  )
+
+  const targetClosed = new DefaultOrcaCliClient({
+    runner: async () => ({
+      exitCode: 1,
+      signal: null,
+      stdout: JSON.stringify({ id: 'env-3', ok: false, error: 'chat is closed' }),
+      stderr: '',
+      timedOut: false,
+      outputLimitExceeded: false
+    })
+  })
+  const closedRes = await targetClosed.sendHandoff({
+    kind: 'bot',
+    botName: 'helper',
+    chatMode: 'existing',
+    chatId: 'c-1',
+    subject: 'x',
+    body: 'y'
+  })
+  assert.equal(closedRes.status, 'failed')
+  if (closedRes.status === 'failed') {
+    assert.equal(closedRes.errorCode, 'target_unavailable')
+  }
+
+  const outputLimit = new DefaultOrcaCliClient({
+    runner: async () => ({
+      exitCode: null,
+      signal: 'SIGTERM',
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      outputLimitExceeded: true
+    })
+  })
+  const limitRes = await outputLimit.sendHandoff({
+    kind: 'session',
+    sessionId: 's',
+    subject: 'x',
+    body: 'y'
+  })
+  assert.equal(limitRes.status, 'uncertain')
+  if (limitRes.status === 'uncertain') {
+    assert.equal(limitRes.errorCode, 'cli_output_limit')
+  }
+})
+
+test('spawns real executable via ORCA_CLI_COMMAND with shell:false and transfers UTF-8 stdin cleanly', async () => {
+  const dir = path.join(process.cwd(), '.test-artifacts', 'phase2', `cli-spawn-${Date.now()}`)
+  await fs.mkdir(dir, { recursive: true })
+  const fakeCliPath = path.join(dir, 'fake orca cli.mjs')
+  await fs.writeFile(
+    fakeCliPath,
+    [
+      '#!/usr/bin/env node',
+      'let body = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (c) => body += c);',
+      'process.stdin.on("end", () => {',
+      '  const out = { id: "spawn-1", ok: true, result: { receiptId: "r-ok", len: body.length, args: process.argv.slice(2) } };',
+      '  process.stdout.write(JSON.stringify(out));',
+      '});'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const prev = process.env.ORCA_CLI_COMMAND
+  process.env.ORCA_CLI_COMMAND = fakeCliPath
+  try {
+    const client = new DefaultOrcaCliClient({ sendTimeoutMs: 5000 })
+    const res = await client.sendHandoff({
+      kind: 'bot',
+      botName: 'demo',
+      chatMode: 'new',
+      subject: '中文主题 $(echo nope)',
+      body: '你好，这是通过 stdin 传递的长正文 $(touch /tmp/nope)'
+    })
+    assert.equal(res.status, 'accepted')
+    if (res.status === 'accepted') {
+      assert.equal(res.receiptId, 'r-ok')
+    }
+  } finally {
+    if (prev === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prev
+  }
+})

@@ -77,21 +77,31 @@ export type ImapSessionSnapshot = {
   nextRetryAt: string | null
 }
 
-export type ImapSessionHooks = {
+export type ImapSessionHooks<
+  TClient extends ImapSessionClientLike = ImapSessionClientLike
+> = {
   onStateChange?: (snapshot: ImapSessionSnapshot) => void
   onSyncTick?: (context: {
-    client: ImapSessionClientLike
+    client: TClient
     folder: string
     reason: 'initial' | 'idle' | 'poll' | 'manual'
     signal: AbortSignal
   }) => Promise<void>
 }
 
-export type ImapSessionDeps = {
-  createClient: (config: ImapSessionConfig) => ImapSessionClientLike
+export type ImapSessionDeps<
+  TClient extends ImapSessionClientLike = ImapSessionClientLike
+> = {
+  createClient: (config: ImapSessionConfig) => TClient
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
   random?: () => number
   now?: () => number
+}
+
+type QueuedManualTask<TClient extends ImapSessionClientLike> = {
+  run: (context: { client: TClient; signal: AbortSignal }) => Promise<void>
+  resolve: () => void
+  reject: (err: unknown) => void
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -142,14 +152,16 @@ function resolveInitialEffectiveMode(syncMode: SyncMode, folderCount: number): {
  * succeeds, release failed sockets before sleeping, pause on definitive auth failures,
  * and tear down immediately on AbortSignal.
  */
-export class ImapSessionManager {
+export class ImapSessionManager<
+  TClient extends ImapSessionClientLike = ImapSessionClientLike
+> {
   private readonly config: ImapSessionConfig
   private readonly folders: readonly string[]
   private readonly pollIntervalMs: number
   private readonly idleRefreshMs: number
   private readonly backoffMs: readonly number[]
-  private readonly deps: ImapSessionDeps
-  private readonly hooks: ImapSessionHooks
+  private readonly deps: ImapSessionDeps<TClient>
+  private readonly hooks: ImapSessionHooks<TClient>
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
   private readonly randomFn: () => number
   private readonly nowFn: () => number
@@ -168,12 +180,14 @@ export class ImapSessionManager {
 
   private runController: AbortController | null = null
   private loopPromise: Promise<void> | null = null
-  private activeClient: ImapSessionClientLike | null = null
+  private activeClient: TClient | null = null
+  private taskQueue: Array<QueuedManualTask<TClient>> = []
+  private waitWakeController: AbortController | null = null
 
   constructor(
     config: ImapSessionConfig,
-    deps: ImapSessionDeps,
-    hooks: ImapSessionHooks = {}
+    deps: ImapSessionDeps<TClient>,
+    hooks: ImapSessionHooks<TClient> = {}
   ) {
     const minutes = config.pollIntervalMinutes ?? DEFAULT_POLL_INTERVAL_MINUTES
     if (
@@ -230,7 +244,79 @@ export class ImapSessionManager {
     return Math.round(base * jitterFactor)
   }
 
-  private async releaseClient(client: ImapSessionClientLike, forceDestroy: boolean): Promise<void> {
+  /**
+   * Queue a manual command-boundary task to run exclusively on the active session connection.
+   * Cleanly exits IDLE (via DONE) or wakes polling sleep, executes queued tasks serially,
+   * and re-EXAMINEs watched folders before resuming IDLE or polling.
+   */
+  enqueueTask(
+    run: (context: { client: TClient; signal: AbortSignal }) => Promise<void>
+  ): Promise<void> {
+    if (!this.loopPromise || !this.runController || this.runController.signal.aborted) {
+      return Promise.reject(new Error('Session is not active'))
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.taskQueue.push({ run, resolve, reject })
+      this.waitWakeController?.abort()
+    })
+  }
+
+  private rejectAllQueuedTasks(err: Error): void {
+    const pending = this.taskQueue.splice(0, this.taskQueue.length)
+    for (const task of pending) {
+      task.reject(err)
+    }
+  }
+
+  private createWaitSignal(parent: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+    const wake = new AbortController()
+    this.waitWakeController = wake
+    const onParentAbort = () => wake.abort()
+    if (parent.aborted) {
+      wake.abort()
+    } else {
+      parent.addEventListener('abort', onParentAbort, { once: true })
+    }
+    return {
+      signal: wake.signal,
+      cleanup: () => {
+        parent.removeEventListener('abort', onParentAbort)
+        if (this.waitWakeController === wake) {
+          this.waitWakeController = null
+        }
+      }
+    }
+  }
+
+  private async drainManualTasks(client: TClient, signal: AbortSignal): Promise<void> {
+    if (this.taskQueue.length === 0) return
+    while (this.taskQueue.length > 0 && !signal.aborted) {
+      const task = this.taskQueue.shift()!
+      try {
+        await task.run({ client, signal })
+        task.resolve()
+      } catch (err) {
+        task.reject(err)
+        if (
+          err instanceof ImapError &&
+          (err.code === 'connection_closed' ||
+            err.code === 'timeout' ||
+            err.code === 'protocol_limit')
+        ) {
+          throw err
+        }
+      }
+    }
+    if (!signal.aborted) {
+      // Restore EXAMINE on the primary/last folder after manual tasks (e.g. backfill or markAsSeen).
+      const restoreFolder = this.folders[0]
+      if (restoreFolder) {
+        await client.examine(restoreFolder)
+      }
+    }
+  }
+
+  private async releaseClient(client: TClient, forceDestroy: boolean): Promise<void> {
     if (this.activeClient === client) {
       this.activeClient = null
     }
@@ -275,6 +361,8 @@ export class ImapSessionManager {
 
     this.loopPromise = this.runLoop(controller.signal).finally(() => {
       cleanupExternal()
+      this.rejectAllQueuedTasks(new Error('Session stopped'))
+      this.waitWakeController = null
       this.activeClient?.destroy()
       this.activeClient = null
       this.runController = null
@@ -287,7 +375,9 @@ export class ImapSessionManager {
   async stop(timeoutMs = 1_500): Promise<void> {
     const controller = this.runController
     const promise = this.loopPromise
+    this.rejectAllQueuedTasks(new Error('Session stopping'))
     if (controller) controller.abort()
+    this.waitWakeController?.abort()
     this.activeClient?.destroy()
     if (promise) {
       await Promise.race([
@@ -337,13 +427,27 @@ export class ImapSessionManager {
         let nextPollAt = this.nowFn() + this.pollIntervalMs
 
         while (!signal.aborted) {
+          if (this.taskQueue.length > 0) {
+            await this.drainManualTasks(client, signal)
+            if (signal.aborted) break
+            continue
+          }
+
           if (this.effectiveMode === 'idle') {
             this.transition('idling')
             const msUntilPoll = Math.max(1, nextPollAt - this.nowFn())
             const idleWindowMs = Math.min(this.idleRefreshMs, msUntilPoll)
+            const waitCtl = this.createWaitSignal(signal)
             try {
-              const idleResult = await client.idle(signal, idleWindowMs)
-              if (signal.aborted || idleResult === 'aborted') break
+              const idleResult = await client.idle(waitCtl.signal, idleWindowMs)
+              waitCtl.cleanup()
+              if (signal.aborted) break
+              if (this.taskQueue.length > 0) {
+                await this.drainManualTasks(client, signal)
+                if (signal.aborted) break
+                continue
+              }
+              if (idleResult === 'aborted') break
               const now = this.nowFn()
               const syncReason = idleResult === 'new_mail' ? 'idle' : 'poll'
               if (idleResult === 'new_mail' || now >= nextPollAt) {
@@ -353,6 +457,7 @@ export class ImapSessionManager {
                 }
               }
             } catch (err) {
+              waitCtl.cleanup()
               if (signal.aborted) break
               if (isIdleRejectionError(err)) {
                 this.idleRejected = true
@@ -367,8 +472,18 @@ export class ImapSessionManager {
           } else {
             this.transition('polling')
             const waitMs = Math.max(0, nextPollAt - this.nowFn())
-            await this.sleepFn(waitMs > 0 ? waitMs : this.pollIntervalMs, signal)
+            const waitCtl = this.createWaitSignal(signal)
+            try {
+              await this.sleepFn(waitMs > 0 ? waitMs : this.pollIntervalMs, waitCtl.signal)
+            } finally {
+              waitCtl.cleanup()
+            }
             if (signal.aborted) break
+            if (this.taskQueue.length > 0) {
+              await this.drainManualTasks(client, signal)
+              if (signal.aborted) break
+              continue
+            }
             await this.syncFolders(client, 'poll', signal)
             nextPollAt = this.nowFn() + this.pollIntervalMs
           }
@@ -439,7 +554,7 @@ export class ImapSessionManager {
   }
 
   private async syncFolders(
-    client: ImapSessionClientLike,
+    client: TClient,
     reason: 'initial' | 'idle' | 'poll',
     signal: AbortSignal
   ): Promise<void> {

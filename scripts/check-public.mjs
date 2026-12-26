@@ -185,12 +185,54 @@ function checkImports(relPath, content) {
     relPath === 'src/contracts.test.ts' ||
     relPath === 'src/diagnostics.ts' ||
     relPath === 'src/diagnostics.test.ts' ||
+    relPath === 'src/store.ts' ||
+    relPath === 'src/store.test.ts' ||
+    relPath === 'src/safe-regex.ts' ||
+    relPath === 'src/safe-regex.test.ts' ||
+    relPath === 'src/rules.ts' ||
+    relPath === 'src/rules.test.ts' ||
+    relPath === 'src/links.ts' ||
+    relPath === 'src/links.test.ts' ||
+    relPath === 'src/archive.ts' ||
+    relPath === 'src/archive.test.ts' ||
+    relPath === 'src/orca-cli.ts' ||
+    relPath === 'src/orca-cli.test.ts' ||
+    relPath === 'src/dispatch.ts' ||
+    relPath === 'src/dispatch.test.ts' ||
+    relPath === 'src/sync.ts' ||
+    relPath === 'src/sync.test.ts' ||
+    relPath === 'src/coordinator.ts' ||
+    relPath === 'src/coordinator.test.ts' ||
     relPath.startsWith('src/mail/')
+
+  const isNoNetworkFile =
+    relPath === 'src/archive.ts' ||
+    relPath === 'src/links.ts' ||
+    relPath === 'src/safe-regex.ts'
+  const forbiddenNetworkSpecs = new Set([
+    'node:http',
+    'node:https',
+    'node:net',
+    'node:tls',
+    'node:dns',
+    'node:dgram',
+    'node:http2',
+    'node:worker_threads',
+    'worker_threads'
+  ])
 
   for (const importRe of importPatterns) {
     let match
     while ((match = importRe.exec(content)) !== null) {
       const spec = match[1]
+      if (isCoreFile && (spec === 'node:worker_threads' || spec === 'worker_threads')) {
+        fail(`${relPath} must not import "${spec}"`)
+        continue
+      }
+      if (isNoNetworkFile && forbiddenNetworkSpecs.has(spec)) {
+        fail(`${relPath} must remain offline/isolated and must not import "${spec}"`)
+        continue
+      }
       if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('node:')) {
         continue
       }
@@ -267,6 +309,18 @@ function checkContent(relPath, content) {
       if (pattern.test(content)) {
         fail(`${relPath} contains a forbidden recursive delete call`)
       }
+    }
+
+    if (relPath.startsWith('src/') && !relPath.endsWith('.test.ts')) {
+      if (/\bshell\s*:\s*true\b/.test(content)) {
+        fail(`${relPath} must not spawn commands with shell: true`)
+      }
+      if (/\bexec\s*\(/.test(content) && relPath === 'src/orca-cli.ts') {
+        fail(`${relPath} must not use shell-based exec()`)
+      }
+    }
+    if ((relPath === 'src/archive.ts' || relPath === 'src/links.ts') && /\bfetch\s*\(/.test(content)) {
+      fail(`${relPath} must not perform network fetch() calls`)
     }
   }
 

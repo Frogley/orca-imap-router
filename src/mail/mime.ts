@@ -988,7 +988,7 @@ export function parseEmailHeader(rawHeader: Uint8Array | string, uid: number): M
   }
 }
 
-function decodeTransferEncodingBytes(
+export function decodeTransferEncodingBytes(
   bodyBytes: Uint8Array,
   encodingRaw: string | undefined
 ): Uint8Array {
@@ -1000,6 +1000,16 @@ function decodeTransferEncodingBytes(
     return decodeQuotedPrintableToBytes(bytesToBinaryString(bodyBytes))
   }
   return Uint8Array.from(bodyBytes)
+}
+
+/** Decode a fetched MIME text body part using its transfer encoding and charset. */
+export function decodeBodyPartBytes(
+  bodyBytes: Uint8Array,
+  encodingRaw?: string | null,
+  charsetRaw?: string | null
+): { text: string; usedCharset: string; lossyFallback: boolean } {
+  const decodedBytes = decodeTransferEncodingBytes(bodyBytes, encodingRaw ?? undefined)
+  return decodeBytesWithCharsetResult(decodedBytes, charsetRaw ?? undefined)
 }
 
 function normalizeContentId(raw: string | undefined): string | null {

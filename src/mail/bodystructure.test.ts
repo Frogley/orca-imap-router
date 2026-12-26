@@ -181,3 +181,25 @@ test('ignores partial BODY[]<offset> and rejects conflicting UID or duplicate BO
     null
   )
 })
+
+test('extracts charset/encoding from BODYSTRUCTURE and keeps specific bodySections separate from full bodyBytes', () => {
+  const res = parseBodyStructure(
+    '("TEXT" "PLAIN" ("CHARSET" "GBK") NIL NIL "QUOTED-PRINTABLE" 64 2 NIL NIL NIL)'
+  )
+  assert.equal(res.structureStatus, 'available')
+  assert.equal(res.parts[0].charset, 'GBK')
+  assert.equal(res.parts[0].encoding, 'quoted-printable')
+
+  const partBytes = Buffer.from('hello part', 'utf8')
+  const frame = parseFetchFrame([
+    { kind: 'text', text: '* 1 FETCH (UID 9 BODY[1.2]<0> ' },
+    { kind: 'literal', declaredLength: partBytes.length, bytes: partBytes },
+    { kind: 'text', text: ')' }
+  ])
+  assert.ok(frame)
+  assert.equal(frame.bodyBytes, null)
+  assert.equal(frame.bodySections?.length, 1)
+  assert.equal(frame.bodySections?.[0].section, '1.2')
+  assert.equal(frame.bodySections?.[0].origin, 0)
+  assert.equal(Buffer.from(frame.bodySections?.[0].bytes ?? []).toString('utf8'), 'hello part')
+})

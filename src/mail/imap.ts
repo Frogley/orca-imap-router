@@ -9,6 +9,7 @@
  * See the repository LICENSE for the MIT license text.
  */
 import net from 'node:net'
+import type { Duplex } from 'node:stream'
 import tls from 'node:tls'
 import { isValidHost } from '../contracts.ts'
 import {
@@ -24,6 +25,8 @@ import {
 } from './bodystructure.ts'
 import {
   bytesToBinaryString,
+  decodeBodyPartBytes,
+  htmlToPlainText,
   parseEmail,
   parseEmailHeader,
   type MailHeader,
@@ -64,18 +67,42 @@ const IMAP_MONTHS = [
   'Dec'
 ] as const
 
+export type ImapTestTransportFactory = (options: {
+  host: string
+  port: number
+  tlsMode: ImapTransportTlsMode
+  signal: AbortSignal
+}) => Promise<Duplex>
+
 export type ImapConnectOptions = {
   host: string
   port: number
   tlsMode: ImapTransportTlsMode
   /** Plaintext IMAP is restricted to loopback hosts for local mock testing. */
   allowInsecurePlain?: boolean
+  /** Internal test-only duplex transport injection; never bypasses TLS in tls/starttls modes. */
+  transportFactory?: ImapTestTransportFactory
   proxyUrl?: string
   connectTimeoutMs?: number
   commandTimeoutMs?: number
   maxMessageBytes?: number
   clientName?: string
   clientVersion?: string
+}
+
+export type FetchBodyPartsOptions = {
+  maxBytes: number
+  maxPartBytes?: number
+  signal?: AbortSignal
+}
+
+export type FetchedBodyPartsResult = {
+  uid: number
+  plainText: string | null
+  html: string | null
+  searchableText: string
+  bodyTruncated: boolean
+  warnings: string[]
 }
 
 export type ImapDateRange = {
@@ -320,7 +347,7 @@ function extractCapabilityTokens(line: string): string[] | null {
     .filter(Boolean)
 }
 
-function detectLiteralKind(contextText: string): 'header' | 'body' | 'metadata' {
+function detectLiteralKind(contextText: string): 'header' | 'body' | 'part' | 'metadata' {
   const combined = contextText.toUpperCase()
   if (/BODY\[\]\s*$/.test(combined) || /BODY\.PEEK\[\]\s*$/.test(combined)) {
     return 'body'
@@ -330,7 +357,33 @@ function detectLiteralKind(contextText: string): 'header' | 'body' | 'metadata' 
   ) {
     return 'header'
   }
+  if (/BODY(?:\.PEEK)?\[[^\]]*\]<\d+>\s*$/.test(combined)) {
+    return 'part'
+  }
+  if (/BODY(?:\.PEEK)?\[[1-9]\d*(?:\.[1-9]\d*)*\]\s*$/.test(combined)) {
+    return 'part'
+  }
   return 'metadata'
+}
+
+const SAFE_PART_SECTION_RE = /^[1-9]\d*(?:\.[1-9]\d*)*$/
+const DEFAULT_MAX_PART_BYTES = 512 * 1024
+
+function selectTextBodyCandidateParts(parts: readonly MailPartSummary[]): MailPartSummary[] {
+  const nestedMessageIds = parts
+    .filter((p) => p.contentType === 'message/rfc822')
+    .map((p) => p.partId)
+  return parts.filter((part) => {
+    if (part.contentType !== 'text/plain' && part.contentType !== 'text/html') return false
+    if (part.disposition === 'attachment') return false
+    if (part.contentId !== null || part.filename) return false
+    if (!SAFE_PART_SECTION_RE.test(part.partId)) return false
+    // Skip text parts nested inside attached message/rfc822 items.
+    if (nestedMessageIds.some((parentId) => part.partId.startsWith(`${parentId}.`))) {
+      return false
+    }
+    return true
+  })
 }
 
 export class ImapClient {
@@ -341,8 +394,8 @@ export class ImapClient {
   private readonly clientName: string
   private readonly clientVersion: string
 
-  private socket: net.Socket | tls.TLSSocket | null = null
-  private pendingSocket: net.Socket | tls.TLSSocket | null = null
+  private socket: net.Socket | tls.TLSSocket | Duplex | null = null
+  private pendingSocket: net.Socket | tls.TLSSocket | Duplex | null = null
   private pendingConnectAbort: AbortController | null = null
   private rxChunks: Buffer[] = []
   private rxLength = 0
@@ -359,6 +412,8 @@ export class ImapClient {
   private currentFrameLiteralBytes = 0
   private currentCommandLiteralBytes = 0
   private activeCommandLiteralLimit = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES
+  private activeBodyLiteralLimit = DEFAULT_MAX_MESSAGE_BYTES
+  private activePartLiteralLimit = DEFAULT_MAX_PART_BYTES
   private closedError: Error | null = null
   private destroyed = false
   private tagSeq = 0
@@ -376,6 +431,7 @@ export class ImapClient {
     this.connectTimeoutMs = options.connectTimeoutMs ?? 15_000
     this.commandTimeoutMs = options.commandTimeoutMs ?? 25_000
     this.maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES
+    this.activeBodyLiteralLimit = this.maxMessageBytes
     this.clientName = options.clientName ?? PLUGIN_ID
     this.clientVersion = options.clientVersion ?? PLUGIN_VERSION
   }
@@ -400,9 +456,15 @@ export class ImapClient {
     }
   }
 
-  private resetCommandBudget(limitBytes = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES): void {
+  private resetCommandBudget(
+    limitBytes = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES,
+    bodyLimitBytes = this.maxMessageBytes,
+    partLimitBytes = DEFAULT_MAX_PART_BYTES
+  ): void {
     this.currentCommandLiteralBytes = 0
     this.activeCommandLiteralLimit = limitBytes
+    this.activeBodyLiteralLimit = bodyLimitBytes
+    this.activePartLiteralLimit = partLimitBytes
   }
 
   private indexOfByteInRx(target: number): number {
@@ -480,6 +542,33 @@ export class ImapClient {
       signal?.addEventListener('abort', onCallerAbort, { once: true })
 
       try {
+        if (this.options.transportFactory) {
+          if (tlsMode !== 'plain') {
+            throw new ImapError(
+              'invalid_argument',
+              'Injected test transportFactory is only permitted with tlsMode "plain"'
+            )
+          }
+          const injected = await this.options.transportFactory({
+            host,
+            port,
+            tlsMode,
+            signal: connectAbort.signal
+          })
+          this.pendingSocket = injected
+          if (connectAbort.signal.aborted || this.destroyed) {
+            injected.destroy()
+            throw new ImapError('timeout', 'IMAP connection aborted')
+          }
+          this.pendingSocket = null
+          this.socket = injected
+          this.attachSocketListeners(injected)
+          if (typeof injected.resume === 'function') injected.resume()
+          const greeting = await this.readNextFrame(this.connectTimeoutMs, connectAbort.signal)
+          this.inspectGreetingAndCaps(greeting)
+          return
+        }
+
         const trimmedProxy = (proxyUrl ?? '').trim()
 
         if (tlsMode === 'tls') {
@@ -1075,23 +1164,35 @@ export class ImapClient {
   }
 
   /** Fetch a single complete RFC 5322 message via BODY.PEEK[] with exact UID and non-partial checks. */
-  async fetchFullMessage(uid: number): Promise<ParsedMail | null> {
+  async fetchFullMessage(
+    uid: number,
+    options?: { maxBytes?: number; signal?: AbortSignal }
+  ): Promise<ParsedMail | null> {
     return this.withLock(async () => {
       if (!isValidUid(uid)) {
         throw new ImapError('invalid_argument', `Invalid UID "${uid}"`)
       }
+      const effectiveMaxBytes =
+        options?.maxBytes !== undefined
+          ? Math.max(1, Math.min(this.maxMessageBytes, Math.floor(options.maxBytes)))
+          : this.maxMessageBytes
+      if (options?.maxBytes !== undefined && (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1)) {
+        throw new ImapError('invalid_argument', `Invalid maxBytes "${options.maxBytes}"`)
+      }
       const frames = await this.runCommand(
         `UID FETCH ${uid} (UID BODY.PEEK[])`,
+        options?.signal,
+        effectiveMaxBytes,
         undefined,
-        this.maxMessageBytes
+        effectiveMaxBytes
       )
       let matchedBody: Uint8Array | null = null
       for (const frame of frames) {
         if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
         const attrs = parseFetchFrame(frame.segments)
         if (!attrs || attrs.uid !== uid || !attrs.bodyBytes) continue
-        if (attrs.bodyBytes.length > this.maxMessageBytes) {
-          throw new ImapMessageTooLargeError(attrs.bodyBytes.length, this.maxMessageBytes)
+        if (attrs.bodyBytes.length > effectiveMaxBytes) {
+          throw new ImapMessageTooLargeError(attrs.bodyBytes.length, effectiveMaxBytes)
         }
         if (matchedBody !== null) {
           throw new ImapError('protocol_limit', `Conflicting BODY[] responses for UID ${uid}`)
@@ -1099,6 +1200,141 @@ export class ImapClient {
         matchedBody = attrs.bodyBytes
       }
       return matchedBody ? parseEmail(matchedBody, uid) : null
+    })
+  }
+
+  /**
+   * Bounded text-body fetcher for oversized messages whose full BODY.PEEK[] exceeds configured limits.
+   * Never downloads oversized attachments and never treats partial BODY[]<0.N> prefixes as complete mail.
+   */
+  async fetchMessageBodyParts(
+    uid: number,
+    parts: readonly MailPartSummary[],
+    options: FetchBodyPartsOptions
+  ): Promise<FetchedBodyPartsResult> {
+    return this.withLock(async () => {
+      if (!isValidUid(uid)) {
+        throw new ImapError('invalid_argument', `Invalid UID "${uid}"`)
+      }
+      if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1) {
+        throw new ImapError('invalid_argument', `Invalid maxBytes "${options.maxBytes}"`)
+      }
+      const totalBudget = Math.floor(options.maxBytes)
+      const perPartCap = Math.max(
+        1,
+        Math.min(totalBudget, Math.floor(options.maxPartBytes ?? DEFAULT_MAX_PART_BYTES))
+      )
+      const warnings: string[] = []
+      const textParts: string[] = []
+      const htmlParts: string[] = []
+      let remaining = totalBudget
+      let bodyTruncated = false
+      let fetchedAnyCandidate = false
+
+      const candidates = selectTextBodyCandidateParts(parts)
+      for (const part of candidates) {
+        if (remaining <= 0) {
+          bodyTruncated = true
+          warnings.push('oversized_body_budget_exhausted')
+          break
+        }
+        const limit = Math.max(1, Math.min(remaining, perPartCap))
+        const frames = await this.runCommand(
+          `UID FETCH ${uid} (UID BODY.PEEK[${part.partId}]<0.${limit}>)`,
+          options.signal,
+          limit + MAX_METADATA_LITERAL_BYTES,
+          undefined,
+          this.maxMessageBytes,
+          limit
+        )
+        let bytes: Uint8Array | null = null
+        for (const frame of frames) {
+          if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
+          const attrs = parseFetchFrame(frame.segments)
+          if (!attrs || attrs.uid !== uid) continue
+          const section = (attrs.bodySections ?? []).find(
+            (s) => s.section === part.partId && (s.origin === 0 || s.origin === null)
+          )
+          if (section) {
+            bytes = section.bytes
+          } else if (attrs.bodySections && attrs.bodySections.some((s) => s.origin !== null && s.origin !== 0)) {
+            warnings.push(`unexpected_partial_origin_part_${part.partId}`)
+          }
+        }
+        if (bytes === null) continue
+        fetchedAnyCandidate = true
+        remaining -= bytes.length
+        if (
+          (part.sizeBytes !== null && part.sizeBytes > limit) ||
+          (part.sizeBytes === null && bytes.length >= limit)
+        ) {
+          bodyTruncated = true
+          warnings.push(`body_part_truncated_${part.partId}`)
+        }
+        const decoded = decodeBodyPartBytes(bytes, part.encoding, part.charset)
+        if (decoded.lossyFallback) {
+          warnings.push(`charset_lossy_fallback: part ${part.partId} used ${decoded.usedCharset}`)
+        }
+        if (part.contentType === 'text/html') {
+          htmlParts.push(decoded.text)
+        } else {
+          textParts.push(decoded.text)
+        }
+      }
+
+      if (!fetchedAnyCandidate) {
+        const prefixLimit = Math.max(1, Math.min(totalBudget, perPartCap))
+        const frames = await this.runCommand(
+          `UID FETCH ${uid} (UID BODY.PEEK[]<0.${prefixLimit}>)`,
+          options.signal,
+          prefixLimit + MAX_METADATA_LITERAL_BYTES,
+          undefined,
+          this.maxMessageBytes,
+          prefixLimit
+        )
+        let prefixBytes: Uint8Array | null = null
+        for (const frame of frames) {
+          if (!/^\*\s+\d+\s+FETCH\b/i.test(frame.line)) continue
+          const attrs = parseFetchFrame(frame.segments)
+          if (!attrs || attrs.uid !== uid) continue
+          const section = (attrs.bodySections ?? []).find(
+            (s) => s.section === '' && s.origin === 0
+          )
+          if (section) {
+            prefixBytes = section.bytes
+          }
+        }
+        bodyTruncated = true
+        warnings.push(
+          parts.length === 0
+            ? 'oversized_structure_unknown_prefix_only'
+            : 'oversized_body_prefix_only'
+        )
+        if (prefixBytes && prefixBytes.length > 0) {
+          const partialParsed = parseEmail(prefixBytes, uid)
+          if (partialParsed.plainText) textParts.push(partialParsed.plainText)
+          if (partialParsed.html) htmlParts.push(partialParsed.html)
+          warnings.push(...partialParsed.warnings)
+        }
+      }
+
+      const plainText = textParts.length > 0 ? textParts.join('\n\n').replace(/\r\n/g, '\n').trim() : null
+      const html = htmlParts.length > 0 ? htmlParts.join('\n\n').trim() : null
+      const searchableText =
+        plainText !== null && plainText.length > 0
+          ? plainText
+          : html !== null
+            ? htmlToPlainText(html)
+            : ''
+
+      return {
+        uid,
+        plainText,
+        html,
+        searchableText,
+        bodyTruncated,
+        warnings
+      }
     })
   }
 
@@ -1378,10 +1614,12 @@ export class ImapClient {
     commandBody: string,
     signal?: AbortSignal,
     literalBudgetBytes = DEFAULT_COMMAND_LITERAL_BUDGET_BYTES,
-    timeoutBudgetMs?: number
+    timeoutBudgetMs?: number,
+    bodyLiteralLimit = this.maxMessageBytes,
+    partLiteralLimit = DEFAULT_MAX_PART_BYTES
   ): Promise<ParsedFrame[]> {
     const tag = this.nextTag()
-    this.resetCommandBudget(literalBudgetBytes)
+    this.resetCommandBudget(literalBudgetBytes, bodyLiteralLimit, partLiteralLimit)
     await this.writeRaw(`${tag} ${commandBody}\r\n`)
     return this.collectTaggedFrames(tag, signal, timeoutBudgetMs)
   }
@@ -1567,8 +1805,8 @@ export class ImapClient {
     this.failAllWaiters(new ImapError('connection_closed', 'IMAP connection closed by peer'))
   }
 
-  private attachSocketListeners(sock: net.Socket | tls.TLSSocket): void {
-    if (typeof sock.setKeepAlive === 'function') {
+  private attachSocketListeners(sock: net.Socket | tls.TLSSocket | Duplex): void {
+    if ('setKeepAlive' in sock && typeof sock.setKeepAlive === 'function') {
       sock.setKeepAlive(true, 60_000)
     }
     sock.on('data', this.onSocketData)
@@ -1576,7 +1814,7 @@ export class ImapClient {
     sock.on('close', this.onSocketClose)
   }
 
-  private detachSocketListeners(sock: net.Socket | tls.TLSSocket): void {
+  private detachSocketListeners(sock: net.Socket | tls.TLSSocket | Duplex): void {
     sock.off('data', this.onSocketData)
     sock.off('error', this.onSocketError)
     sock.off('close', this.onSocketClose)
@@ -1664,13 +1902,15 @@ export class ImapClient {
         const kind = detectLiteralKind(prevLine ? `${prevLine}${prefix}` : prefix)
         const perLiteralLimit =
           kind === 'body'
-            ? this.maxMessageBytes
-            : kind === 'header'
-              ? MAX_HEADER_BYTES
-              : MAX_METADATA_LITERAL_BYTES
+            ? this.activeBodyLiteralLimit
+            : kind === 'part'
+              ? this.activePartLiteralLimit
+              : kind === 'header'
+                ? MAX_HEADER_BYTES
+                : MAX_METADATA_LITERAL_BYTES
         if (!Number.isSafeInteger(declaredLength) || declaredLength < 0 || declaredLength > perLiteralLimit) {
           if (kind === 'body') {
-            this.abortForProtocolLimit(new ImapMessageTooLargeError(declaredLength, this.maxMessageBytes))
+            this.abortForProtocolLimit(new ImapMessageTooLargeError(declaredLength, this.activeBodyLiteralLimit))
           } else {
             this.abortForProtocolLimit(
               new ImapError(
@@ -1684,7 +1924,8 @@ export class ImapClient {
 
         this.currentFrameLiteralBytes += declaredLength
         this.currentCommandLiteralBytes += declaredLength
-        const maxFrameLiteralBytes = this.maxMessageBytes + 2 * MAX_HEADER_BYTES
+        const maxFrameLiteralBytes =
+          Math.max(this.activeBodyLiteralLimit, this.activePartLiteralLimit) + 2 * MAX_HEADER_BYTES
         if (
           this.currentFrameLiteralBytes > maxFrameLiteralBytes ||
           this.currentCommandLiteralBytes > this.activeCommandLiteralLimit

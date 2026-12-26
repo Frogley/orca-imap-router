@@ -854,3 +854,33 @@ test('ImapClient guards host/tlsMode, aborts greeting and active/pre-continuatio
     await normalIdleServer.close()
   }
 })
+
+test('ImapClient enforces per-call maxBytes override in fetchFullMessage and rejects non-plain transportFactory', async () => {
+  const server = await startMockImapServer({
+    mails: [{ uid: 21, raw: Buffer.alloc(2048, 'B') }]
+  })
+  const client = new ImapClient({
+    host: '127.0.0.1',
+    port: server.port,
+    tlsMode: 'plain',
+    maxMessageBytes: 8192
+  })
+  const badTlsFactory = new ImapClient({
+    host: '127.0.0.1',
+    port: 993,
+    tlsMode: 'tls',
+    transportFactory: async () => {
+      throw new Error('should not be called')
+    }
+  })
+  try {
+    await assert.rejects(() => badTlsFactory.connect(), /only permitted with tlsMode "plain"/)
+    await client.connect()
+    await client.login('user@example.com', 'pass', false)
+    await assert.rejects(() => client.fetchFullMessage(21, { maxBytes: 512 }), ImapMessageTooLargeError)
+  } finally {
+    client.destroy()
+    badTlsFactory.destroy()
+    await server.close()
+  }
+})
