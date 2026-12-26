@@ -139,13 +139,10 @@ async function runDiagnostic(): Promise<void> {
     return
   }
 
-  // Clear in-memory password input and strip any embedded proxy credentials before dispatching.
+  // Clear in-memory password and any credential-bearing proxy URL before dispatching.
   set(passwordAtom, '')
-  if (proxyUrl) {
-    set(
-      proxyUrlAtom,
-      proxyUrl.replace(/((?:https?|socks5h?|socks):\/\/)([^/@\s]+)@/gi, '$1***@')
-    )
+  if (proxyUrl && proxyUrl.includes('@')) {
+    set(proxyUrlAtom, '')
   }
   set(testingAtom, true)
   try {

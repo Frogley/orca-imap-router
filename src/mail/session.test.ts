@@ -311,3 +311,149 @@ test('configured poll mode ignores server IDLE capability honestly', async () =>
   assert.equal(manager.getSnapshot().effectiveMode, 'poll')
   assert.equal(manager.getSnapshot().effectiveModeReason, 'configured_poll')
 })
+
+test('does not reset backoff until initial sync succeeds and releases failed client before sleeping', async () => {
+  const controller = new AbortController()
+  const events: string[] = []
+  const delays: number[] = []
+
+  const manager = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'poll',
+      pollIntervalMinutes: 5,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () =>
+        createFakeClient({
+          destroy: () => {
+            events.push('destroy')
+          }
+        }),
+      random: () => 0.5,
+      sleep: async (ms) => {
+        events.push(`sleep:${ms}`)
+        delays.push(ms)
+        if (delays.length >= 3) controller.abort()
+      }
+    },
+    {
+      onSyncTick: async () => {
+        events.push('sync-fail')
+        throw new Error('transient sync error')
+      }
+    }
+  )
+
+  await manager.start(controller.signal)
+  assert.deepEqual(delays, [5_000, 15_000, 45_000])
+  assert.ok(events.indexOf('destroy') < events.indexOf('sleep:5000'))
+})
+
+test('retries temporary LOGIN command_rejected failures instead of entering auth_failed', async () => {
+  const controller = new AbortController()
+  let attempts = 0
+  const manager = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'poll',
+      pollIntervalMinutes: 5,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () =>
+        createFakeClient({
+          async login() {
+            attempts += 1
+            throw new ImapError('command_rejected', 'NO [UNAVAILABLE] busy')
+          }
+        }),
+      sleep: async () => {
+        controller.abort()
+      }
+    }
+  )
+
+  await manager.start(controller.signal)
+  assert.equal(attempts, 1)
+  assert.equal(manager.getSnapshot().state, 'stopped')
+})
+
+test('bounds single-folder IDLE by pollIntervalMinutes and switches multi-folder auto mode to polling', async () => {
+  const singleAbort = new AbortController()
+  const idleTimeouts: number[] = []
+
+  const singleManager = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'auto',
+      pollIntervalMinutes: 1,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () =>
+        createFakeClient({
+          supportsIdle: true,
+          async idle(_signal, timeoutMs) {
+            idleTimeouts.push(timeoutMs ?? -1)
+            singleAbort.abort()
+            return 'aborted'
+          }
+        })
+    }
+  )
+
+  await singleManager.start(singleAbort.signal)
+  assert.deepEqual(idleTimeouts, [60_000])
+
+  const multiAbort = new AbortController()
+  let multiIdleCalls = 0
+  const multiManager = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'auto',
+      pollIntervalMinutes: 2,
+      folders: ['INBOX', 'Archive']
+    },
+    {
+      createClient: () =>
+        createFakeClient({
+          supportsIdle: true,
+          async idle() {
+            multiIdleCalls += 1
+            return 'new_mail'
+          }
+        }),
+      sleep: async () => {
+        multiAbort.abort()
+      }
+    }
+  )
+
+  await multiManager.start(multiAbort.signal)
+  assert.equal(multiIdleCalls, 0)
+  assert.equal(multiManager.getSnapshot().effectiveMode, 'poll')
+  assert.equal(multiManager.getSnapshot().effectiveModeReason, 'multi_folder_poll')
+  assert.equal(multiManager.getSnapshot().idleFolder, null)
+})

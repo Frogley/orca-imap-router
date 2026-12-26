@@ -12,6 +12,9 @@ import {
 let secretProtection: SecretProtectionStatus = 'unavailable'
 let lastDiagnostic: ConnectionTestResult | null = null
 let active = false
+let generation = 0
+let diagnosticSeq = 0
+let latestCommittedSeq = 0
 const activeDiagnostics = new Set<AbortController>()
 
 function buildSnapshot(): RouterSnapshot {
@@ -24,42 +27,57 @@ function buildSnapshot(): RouterSnapshot {
   }
 }
 
-async function detectSecretProtection(orca: OrcaWorkerApi): Promise<SecretProtectionStatus> {
+async function detectSecretProtection(
+  orca: OrcaWorkerApi,
+  runGen: number
+): Promise<SecretProtectionStatus> {
+  let detected: SecretProtectionStatus = 'unavailable'
   try {
     const result = await orca.host.call('secrets.protection')
-    secretProtection = result.status === 'os-keyring' ? 'os-keyring' : 'unavailable'
+    detected = result.status === 'os-keyring' ? 'os-keyring' : 'unavailable'
   } catch (err) {
-    secretProtection = 'unavailable'
+    detected = 'unavailable'
     orca.log(
       `secrets.protection check unavailable: ${err instanceof Error ? err.message : String(err)}`
     )
   }
-  return secretProtection
+  if (active && runGen === generation) {
+    secretProtection = detected
+  }
+  return detected
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
   active = true
+  generation += 1
+  const runGen = generation
+  latestCommittedSeq = 0
+
   // Phase 1 performs no background network connections until a user explicitly runs diagnostics.
-  void detectSecretProtection(orca).then(() => {
-    if (active) {
+  void detectSecretProtection(orca, runGen).then(() => {
+    if (active && runGen === generation) {
       orca.panels.post('router.snapshotChanged', buildSnapshot())
     }
   })
 
   orca.panels.handle('router.getSnapshot', async () => {
-    await detectSecretProtection(orca)
+    await detectSecretProtection(orca, runGen)
     return buildSnapshot()
   })
 
   orca.panels.handle('router.checkProtection', async () => {
-    const status = await detectSecretProtection(orca)
-    orca.panels.post('router.snapshotChanged', buildSnapshot())
+    const status = await detectSecretProtection(orca, runGen)
+    if (active && runGen === generation) {
+      orca.panels.post('router.snapshotChanged', buildSnapshot())
+    }
     return { status }
   })
 
   orca.panels.handle('router.testConnection', async (input: ConnectionTestInput, context) => {
     const controller = new AbortController()
     activeDiagnostics.add(controller)
+    diagnosticSeq += 1
+    const seq = diagnosticSeq
 
     const onCallerAbort = () => controller.abort()
     if (context.signal.aborted) {
@@ -70,11 +88,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     try {
       const result = await runReadOnlyDiagnostic(input, {}, controller.signal)
-      lastDiagnostic = result
-      orca.log(
-        `diagnostic host=${result.host} port=${result.port} ok=${String(result.ok)} idle=${String(result.idleSupported)}`
-      )
-      orca.panels.post('router.snapshotChanged', buildSnapshot())
+      const isCurrent = active && runGen === generation && !controller.signal.aborted && seq >= latestCommittedSeq
+      if (isCurrent) {
+        latestCommittedSeq = seq
+        lastDiagnostic = result
+        orca.log(
+          `diagnostic host=${result.host} port=${result.port} ok=${String(result.ok)} idle=${String(result.idleSupported)}`
+        )
+        orca.panels.post('router.snapshotChanged', buildSnapshot())
+      }
       return result
     } finally {
       context.signal.removeEventListener('abort', onCallerAbort)
@@ -85,6 +107,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
 export async function deactivate(): Promise<void> {
   active = false
+  generation += 1
+  latestCommittedSeq = 0
   const controllers = Array.from(activeDiagnostics)
   activeDiagnostics.clear()
   for (const controller of controllers) {

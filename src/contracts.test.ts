@@ -446,3 +446,23 @@ test('validates MailMetaV1 rejects uppercase SHA-256 and secret keys nested deep
   }
   assert.equal(validateMailMetaV1(nestedSecret).ok, false)
 })
+
+test('rejects array-coerced enum bypasses, extra MailMetaV1 properties, and rolled-over dates', () => {
+  assert.equal(validateAccountConfig({ ...baseAccount(), tlsMode: ['tls'] }).ok, false)
+  assert.equal(validateAccountConfig({ ...baseAccount(), syncMode: ['auto'] }).ok, false)
+  assert.equal(validateAccountConfig({ ...baseAccount(), preset: ['163'] }).ok, false)
+
+  const meta = baseMailMeta()
+  assert.equal(
+    validateMailMetaV1({ ...meta, source: { ...meta.source, extra: true } }).ok,
+    false
+  )
+  assert.equal(
+    validateMailMetaV1({ ...meta, archivedAt: '2026-02-29T00:00:00Z' }).ok,
+    false
+  )
+  assert.equal(
+    validateMailMetaV1({ ...meta, archivedAt: '2024-02-29T12:00:00Z' }).ok,
+    true
+  )
+})

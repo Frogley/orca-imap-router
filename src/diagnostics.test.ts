@@ -200,3 +200,49 @@ test('reports fatal ID handshake failure and respects pre-aborted signal', async
   assert.equal(idFailRes.errorCode, 'network_failed')
   assert.equal(idFailRes.idHandshake.status, 'failed')
 })
+
+test('never echoes schemeless proxy credentials, truncates huge preview fields, and prefers bounded search', async () => {
+  const badProxy = await runReadOnlyDiagnostic({
+    ...baseInput(),
+    proxyUrl: 'u:synthetic-proxy-pass@proxy.example.invalid:99999'
+  })
+  assert.equal(badProxy.ok, false)
+  assert.equal(badProxy.errorCode, 'invalid_input')
+  assert.equal(JSON.stringify(badProxy).includes('synthetic-proxy-pass'), false)
+
+  let usedLatest = false
+  let unboundedAfterCalled = false
+  const boundedRes = await runReadOnlyDiagnostic(baseInput(), {
+    createClient: () =>
+      fakeDiagnosticClient({
+        async searchLatestUids(limit, uidNext) {
+          usedLatest = limit === 2 && uidNext === 103
+          return [102]
+        },
+        async searchUidsAfter() {
+          unboundedAfterCalled = true
+          return []
+        },
+        async fetchSummaries() {
+          return [
+            {
+              uid: 102,
+              messageId: '<102@example.invalid>',
+              subject: 'S'.repeat(400),
+              fromName: 'Sender',
+              fromAddress: 'sender@example.invalid',
+              headerDate: null,
+              internalDate: null,
+              sizeBytes: 100,
+              structureStatus: 'available',
+              parts: []
+            }
+          ]
+        }
+      })
+  })
+  assert.equal(boundedRes.ok, true)
+  assert.equal(usedLatest, true)
+  assert.equal(unboundedAfterCalled, false)
+  assert.ok((boundedRes.previews[0]?.subject.length ?? 0) <= 256)
+})

@@ -60,6 +60,18 @@ test('parses From address with RFC 2047 display name and bare address', () => {
   const from2 = parseAddressHeader('plain-sender@example.org')
   assert.equal(from2.address, 'plain-sender@example.org')
   assert.equal(from2.name, '')
+
+  const spoofedQuoted = parseAddressHeader('"<alias@example.invalid>" <sender@example.invalid>')
+  assert.equal(spoofedQuoted.address, 'sender@example.invalid')
+  assert.equal(spoofedQuoted.name, '<alias@example.invalid>')
+
+  const quotedOnly = parseAddressHeader('"alias@example.invalid"')
+  assert.equal(quotedOnly.address, '')
+
+  const encodedSpoof = parseAddressHeader(
+    `=?UTF-8?Q?=3Cfake@example.invalid=3E?= <real@example.invalid>`
+  )
+  assert.equal(encodedSpoof.address, 'real@example.invalid')
 })
 
 test('separates plainText, html, searchableText, inlineParts, and attachments', () => {
@@ -189,9 +201,15 @@ test('sanitizes traversal, trailing dots/spaces, Windows reserved names, and col
   assert.equal(sanitizeFilename('../../../../etc/passwd'), 'passwd')
   assert.equal(sanitizeFilename('..\\..\\dir\\item?.dat'), 'item_.dat')
   assert.equal(sanitizeFilename('CON.txt'), '_CON.txt')
+  assert.equal(sanitizeFilename('CON.backup.txt'), '_CON.backup.txt')
   assert.equal(sanitizeFilename('nul'), '_nul')
   assert.equal(sanitizeFilename('report.pdf. . '), 'report.pdf')
   assert.equal(sanitizeFilename('...'), 'attachment.bin')
+
+  const longCjk = `${'中'.repeat(100)}.pdf`
+  const shortenedCjk = sanitizeFilename(longCjk)
+  assert.ok(shortenedCjk.endsWith('.pdf'))
+  assert.ok(Buffer.byteLength(shortenedCjk, 'utf8') <= 240)
 
   const longName = `${'a'.repeat(180)}.pdf`
   const shortened = sanitizeFilename(longName)
@@ -315,4 +333,22 @@ test('handles inline HTML cid part without Content-Disposition and raw UTF-8 hea
   assert.equal(parsed.inlineParts[0].contentId, 'banner-1')
   assert.equal(parsed.inlineParts[0].safeFilename, 'inline-1.jpg')
   assert.equal(parsed.attachments.length, 0)
+})
+
+test('preserves body text of headerless multipart subparts starting with a blank line', () => {
+  const boundary = 'bnd_headerless'
+  const raw = [
+    'From: sender@example.invalid',
+    'Subject: Headerless Subpart',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    '',
+    'Plain text without subpart headers',
+    `--${boundary}--`
+  ].join('\r\n')
+
+  const parsed = parseEmail(raw, 203)
+  assert.equal(parsed.complete, true)
+  assert.equal(parsed.plainText, 'Plain text without subpart headers')
 })

@@ -79,8 +79,10 @@ test('parses message/rfc822 nested body structures and skips unknown extensions'
   const res = parseBodyStructure(input)
   assert.equal(res.structureStatus, 'available')
   assert.equal(res.parts.length, 2)
+  assert.equal(res.parts[0].partId, '1')
   assert.equal(res.parts[0].contentType, 'message/rfc822')
   assert.equal(res.parts[0].filename, 'nested.eml')
+  assert.equal(res.parts[1].partId, '1.1')
   assert.equal(res.parts[1].contentType, 'text/plain')
 })
 
@@ -115,4 +117,51 @@ test('parses zero-length literal and FLAGS list cleanly in parseFetchFrame', () 
   assert.equal(attrs.uid, 202)
   assert.deepEqual(attrs.flags, ['\\Seen', '\\Flagged'])
   assert.equal(attrs.bodyBytes?.length, 0)
+})
+
+test('preserves UID and headers when BODYSTRUCTURE exceeds nesting depth inside FETCH frame', () => {
+  const headerBytes = Buffer.from('Subject: Deep Mail\r\nFrom: sender@example.invalid\r\n\r\n', 'utf8')
+  const deepStructure =
+    '('.repeat(MAX_BODYSTRUCTURE_DEPTH + 6) +
+    '"TEXT" "PLAIN" NIL NIL NIL "7BIT" 1 1' +
+    ')'.repeat(MAX_BODYSTRUCTURE_DEPTH + 6)
+  const segments: ImapFrameSegment[] = [
+    {
+      kind: 'text',
+      text: `* 1 FETCH (UID 303 INTERNALDATE "15-Dec-2026 09:00:00 +0000" RFC822.SIZE 100 BODYSTRUCTURE ${deepStructure} BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE CONTENT-TYPE)] `
+    },
+    { kind: 'literal', declaredLength: headerBytes.length, bytes: headerBytes },
+    { kind: 'text', text: ')' }
+  ]
+  const attrs = parseFetchFrame(segments)
+  assert.ok(attrs)
+  assert.equal(attrs.uid, 303)
+  assert.equal(attrs.bodyStructure.structureStatus, 'unknown')
+  assert.equal(Buffer.from(attrs.headerBytes ?? []).toString('utf8'), headerBytes.toString('utf8'))
+})
+
+test('ignores partial BODY[]<offset> and rejects conflicting UID or duplicate BODY[]', () => {
+  const chunk = Buffer.from('partial', 'utf8')
+  const partial = parseFetchFrame([
+    { kind: 'text', text: '* 1 FETCH (UID 11 BODY[]<15> ' },
+    { kind: 'literal', declaredLength: chunk.length, bytes: chunk },
+    { kind: 'text', text: ')' }
+  ])
+  assert.ok(partial)
+  assert.equal(partial.bodyBytes, null)
+
+  assert.equal(
+    parseFetchFrame([{ kind: 'text', text: '* 1 FETCH (UID 11 UID 12 FLAGS ())' }]),
+    null
+  )
+  assert.equal(
+    parseFetchFrame([
+      { kind: 'text', text: '* 1 FETCH (UID 11 BODY[] ' },
+      { kind: 'literal', declaredLength: chunk.length, bytes: chunk },
+      { kind: 'text', text: ' BODY[] ' },
+      { kind: 'literal', declaredLength: chunk.length, bytes: chunk },
+      { kind: 'text', text: ')' }
+    ]),
+    null
+  )
 })

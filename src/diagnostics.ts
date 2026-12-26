@@ -1,6 +1,4 @@
-import {
-  PROVIDER_PRESETS
-} from './mail/providers.ts'
+import { PROVIDER_PRESETS } from './mail/providers.ts'
 import {
   ImapClient,
   ImapError,
@@ -20,14 +18,18 @@ import type {
 
 export const DEFAULT_DIAGNOSTIC_PREVIEW_LIMIT = 5
 export const MAX_DIAGNOSTIC_PREVIEW_LIMIT = 20
+const MAX_PREVIEW_SUBJECT_CHARS = 256
+const MAX_PREVIEW_FIELD_CHARS = 256
+const MAX_ERROR_CHARS = 1024
 
 export type DiagnosticImapClientLike = {
   readonly supportsIdle: boolean
   readonly lastIdResult: ImapIdResult
-  connect(): Promise<void>
+  connect(signal?: AbortSignal): Promise<void>
   login(username: string, password: string, sendImapId: boolean): Promise<void>
   examine(folder: string): Promise<ImapExamineResult>
-  searchUidsSince(range: { since: string; before?: string }): Promise<number[]>
+  searchUidsSince(range: { since: string; before?: string }, maxUid?: number): Promise<number[]>
+  searchLatestUids?(limit: number, uidNext?: number): Promise<number[]>
   searchUidsAfter(afterUid: number): Promise<number[]>
   fetchSummaries(uids: readonly number[]): Promise<MailSummary[]>
   close(): Promise<void>
@@ -44,13 +46,28 @@ export type DiagnosticDeps = {
   now?: () => number
 }
 
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  return `${text.slice(0, maxChars - 1)}…`
+}
+
 function redactSecrets(message: string, secrets: readonly string[]): string {
   let out = sanitizeProxyString(message)
   for (const secret of secrets) {
     if (!secret) continue
     out = out.split(secret).join('***')
   }
-  return out
+  return truncateText(out, MAX_ERROR_CHARS)
+}
+
+function extractRawProxySecret(rawProxy: string): string | null {
+  const match = rawProxy.match(/(?:[a-z][a-z0-9+.-]*:\/\/)?[^/@\s:]+:([^/@\s]+)@/i)
+  if (!match?.[1]) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return match[1]
+  }
 }
 
 function classifyError(err: unknown): DiagnosticErrorCode {
@@ -62,7 +79,7 @@ function classifyError(err: unknown): DiagnosticErrorCode {
     return 'protocol_failed'
   }
   const text = err instanceof Error ? err.message : String(err)
-  if (/timed out|timeout/i.test(text)) return 'timeout'
+  if (/timed out|timeout|aborted/i.test(text)) return 'timeout'
   if (/AUTHENTICATIONFAILED|INVALID CREDENTIALS|LOGIN/i.test(text)) return 'auth_failed'
   if (/ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|TLS|CERT|socket/i.test(text)) return 'network_failed'
   return 'protocol_failed'
@@ -82,10 +99,14 @@ function countAttachments(summary: MailSummary): number {
 function toPreview(summary: MailSummary): DiagnosticMessagePreview {
   return {
     uid: summary.uid,
-    subject: summary.subject,
-    fromAddress: summary.fromAddress,
-    headerDate: summary.headerDate,
-    internalDate: summary.internalDate,
+    subject: truncateText(summary.subject, MAX_PREVIEW_SUBJECT_CHARS),
+    fromAddress: truncateText(summary.fromAddress, MAX_PREVIEW_FIELD_CHARS),
+    headerDate: summary.headerDate
+      ? truncateText(summary.headerDate, MAX_PREVIEW_FIELD_CHARS)
+      : null,
+    internalDate: summary.internalDate
+      ? truncateText(summary.internalDate, MAX_PREVIEW_FIELD_CHARS)
+      : null,
     sizeBytes: summary.sizeBytes,
     structureStatus: summary.structureStatus,
     attachmentCount: countAttachments(summary)
@@ -121,7 +142,7 @@ function makeFailure(
     dateRangeMatchCount: null,
     previews: [],
     errorCode,
-    error,
+    error: truncateText(error, MAX_ERROR_CHARS),
     testedAt: new Date(nowFn()).toISOString(),
     ...partial
   }
@@ -145,7 +166,10 @@ export async function runReadOnlyDiagnostic(
   const proxyRaw = (input.proxyUrl ?? '').trim()
   const secretsToRedact: string[] = [password]
 
-  if (!PROVIDER_PRESETS[input.preset]) {
+  const rawProxySecret = proxyRaw ? extractRawProxySecret(proxyRaw) : null
+  if (rawProxySecret) secretsToRedact.push(rawProxySecret)
+
+  if (typeof input.preset !== 'string' || !PROVIDER_PRESETS[input.preset]) {
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '不支持的邮箱预设。')
   }
   if (!host || /[\r\n\0\s]/.test(host)) {
@@ -167,8 +191,8 @@ export async function runReadOnlyDiagnostic(
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '文件夹名称不能包含换行或控制字符。')
   }
 
-  let dateSince = (input.dateSince ?? '').trim()
-  let dateUntil = (input.dateUntil ?? '').trim()
+  const dateSince = (input.dateSince ?? '').trim()
+  const dateUntil = (input.dateUntil ?? '').trim()
   let dateBefore: string | undefined
   if (dateUntil && !dateSince) {
     return makeFailure(input, startedAt, nowFn, 'invalid_input', '填写结束日期时必须同时填写起始日期。')
@@ -181,7 +205,6 @@ export async function runReadOnlyDiagnostic(
         if (dateUntil < dateSince) {
           return makeFailure(input, startedAt, nowFn, 'invalid_input', '结束日期不能早于起始日期。')
         }
-        // Convert inclusive UI end date to exclusive IMAP BEFORE.
         dateBefore = nextCalendarDate(dateUntil)
       }
     } catch (err) {
@@ -199,13 +222,14 @@ export async function runReadOnlyDiagnostic(
     try {
       const parsedProxy = parseProxyUrl(proxyRaw)
       if (parsedProxy?.password) secretsToRedact.push(parsedProxy.password)
-    } catch (err) {
+    } catch {
+      // Never echo raw proxy input back to logs, snapshots, or UI panels.
       return makeFailure(
         input,
         startedAt,
         nowFn,
         'invalid_input',
-        redactSecrets(err instanceof Error ? err.message : '代理地址格式无效。', secretsToRedact)
+        '代理地址格式无效，请使用 http://host:port、https://host:port 或 socks5://host:port。'
       )
     }
   }
@@ -252,7 +276,7 @@ export async function runReadOnlyDiagnostic(
   let idleSupported: boolean | null = null
 
   try {
-    await client.connect()
+    await client.connect(signal)
     await client.login(username, password, input.sendImapId)
     idHandshake = {
       ...client.lastIdResult,
@@ -265,15 +289,21 @@ export async function runReadOnlyDiagnostic(
     const examine = await client.examine(folder)
     let matchedUids: number[] = []
     let dateRangeMatchCount: number | null = null
+    const maxUid = examine.uidNext > 1 ? examine.uidNext - 1 : undefined
 
     if (dateSince) {
-      matchedUids = await client.searchUidsSince({
-        since: dateSince,
-        before: dateBefore
-      })
+      matchedUids =
+        examine.exists > 0
+          ? await client.searchUidsSince(
+              { since: dateSince, before: dateBefore },
+              maxUid
+            )
+          : []
       dateRangeMatchCount = matchedUids.length
     } else if (examine.exists > 0) {
-      matchedUids = await client.searchUidsAfter(0)
+      matchedUids = client.searchLatestUids
+        ? await client.searchLatestUids(previewLimit, examine.uidNext)
+        : await client.searchUidsAfter(0)
     }
 
     const sampleUids = matchedUids.slice(-previewLimit).reverse()
@@ -285,7 +315,7 @@ export async function runReadOnlyDiagnostic(
 
     const recommendedMode = idleSupported ? 'idle' : 'poll'
     const recommendedModeReason = idleSupported
-      ? '服务器 CAPABILITY 声明支持 IDLE，自动模式将使用实时推送 + 轮询兜底。'
+      ? '服务器 CAPABILITY 声明支持 IDLE，单文件夹自动模式将使用实时推送 + 轮询兜底；多文件夹自动模式将按间隔轮询。'
       : '服务器 CAPABILITY 未声明 IDLE，自动模式将按设定间隔（默认 5 分钟）定时轮询。'
 
     return {

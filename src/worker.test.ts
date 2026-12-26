@@ -60,3 +60,29 @@ test('validates router.testConnection input without leaking secrets or touching 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('does not leak schemeless proxy credentials in diagnostic snapshot or posts', async () => {
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const result = await worker.request('router.testConnection', {
+    preset: '163',
+    host: 'imap.example.invalid',
+    port: 993,
+    tlsMode: 'tls',
+    username: 'user@example.invalid',
+    password: 'super-secret-password',
+    folder: 'INBOX',
+    sendImapId: true,
+    proxyUrl: 'u:synthetic-proxy-secret@proxy.example.invalid:99999'
+  })
+  assert.equal(result.ok, false)
+  assert.equal(result.errorCode, 'invalid_input')
+  assert.equal(JSON.stringify(result).includes('synthetic-proxy-secret'), false)
+  assert.equal(JSON.stringify(worker.posts).includes('synthetic-proxy-secret'), false)
+  assert.equal(JSON.stringify(worker.logs).includes('synthetic-proxy-secret'), false)
+  await worker.deactivate()
+})

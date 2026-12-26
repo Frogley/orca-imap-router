@@ -398,3 +398,111 @@ test('rejects invalid proxy hosts, ports, and SOCKS5 credential mismatches', asy
     await target.close()
   }
 })
+
+test('redacts schemeless proxy credentials, keeps explicit port 80, rejects oversized CONNECT headers, and aborts cleanly', async () => {
+  assert.throws(
+    () => parseProxyUrl('u:synthetic-pass@proxy.example.invalid:99999'),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      assert.equal(msg.includes('synthetic-pass'), false)
+      assert.equal(msg.includes('proxy.example.invalid'), false)
+      return true
+    }
+  )
+  assert.equal(
+    sanitizeProxyString('failed via u:synthetic-pass@proxy.example.invalid:8080'),
+    'failed via ***@proxy.example.invalid:8080'
+  )
+  assert.equal(parseProxyUrl('http://example.invalid:80')?.port, 80)
+
+  const hugeSockets = new Set<net.Socket>()
+  const hugeHeaderServer = net.createServer((socket) => {
+    hugeSockets.add(socket)
+    socket.on('close', () => hugeSockets.delete(socket))
+    socket.on('error', () => {})
+    socket.once('data', () => {
+      socket.write(`HTTP/1.1 200 Connection Established\r\nX-Pad: ${'A'.repeat(20_000)}\r\n\r\n`)
+    })
+  })
+  await new Promise<void>((resolve) => hugeHeaderServer.listen(0, '127.0.0.1', () => resolve()))
+  const hugePort = (hugeHeaderServer.address() as net.AddressInfo).port
+
+  const hangSockets = new Set<net.Socket>()
+  const hangingServer = net.createServer((socket) => {
+    hangSockets.add(socket)
+    socket.on('close', () => hangSockets.delete(socket))
+    socket.on('error', () => {})
+  })
+  await new Promise<void>((resolve) => hangingServer.listen(0, '127.0.0.1', () => resolve()))
+  const hangPort = (hangingServer.address() as net.AddressInfo).port
+
+  try {
+    await assert.rejects(
+      () =>
+        connectViaProxy({
+          proxyUrl: `http://127.0.0.1:${hugePort}`,
+          targetHost: 'imap.example.invalid',
+          targetPort: 993
+        }),
+      /headers too large/
+    )
+
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 30)
+    await assert.rejects(
+      () =>
+        connectViaProxy({
+          proxyUrl: `http://127.0.0.1:${hangPort}`,
+          targetHost: 'imap.example.invalid',
+          targetPort: 993,
+          timeoutMs: 5000,
+          signal: ac.signal
+        }),
+      /aborted/
+    )
+  } finally {
+    for (const s of hugeSockets) s.destroy()
+    for (const s of hangSockets) s.destroy()
+    await new Promise<void>((resolve) => hugeHeaderServer.close(() => resolve()))
+    await new Promise<void>((resolve) => hangingServer.close(() => resolve()))
+  }
+})
+
+test('encodes IPv4-mapped IPv6 targets over SOCKS5 without throwing', async () => {
+  const received: Buffer[] = []
+  const sockets = new Set<net.Socket>()
+  const server = net.createServer((client) => {
+    sockets.add(client)
+    client.on('close', () => sockets.delete(client))
+    client.on('error', () => {})
+    let stage = 0
+    client.on('data', (chunk) => {
+      if (stage === 0) {
+        stage = 1
+        client.write(Buffer.from([0x05, 0x00]))
+      } else {
+        received.push(Buffer.from(chunk))
+        client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]))
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const port = (server.address() as net.AddressInfo).port
+  try {
+    const sock = await connectViaProxy({
+      proxyUrl: `socks5://127.0.0.1:${port}`,
+      targetHost: '::ffff:127.0.0.1',
+      targetPort: 993
+    })
+    sock.destroy()
+    const pkt = Buffer.concat(received)
+    assert.equal(pkt[3], 0x04)
+    assert.deepEqual(
+      pkt.subarray(4, 20),
+      Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1])
+    )
+  } finally {
+    for (const s of sockets) s.destroy()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})

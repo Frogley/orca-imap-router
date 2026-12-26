@@ -75,7 +75,7 @@ test('renders Chinese diagnostic panel, clears password on submit, and shows IDL
   assert.equal(receivedHost, 'imap.163.com')
   assert.equal(receivedPassword, 'temp-auth-code')
   assert.equal(view.valueOf({ label: '授权码 / 密码' }), '')
-  assert.equal(view.valueOf({ label: '代理地址（可选）' }), 'socks5://***@127.0.0.1:1080')
+  assert.equal(view.valueOf({ label: '代理地址（可选）' }), '')
   assert.ok(view.find({ text: '不支持 IDLE（将自动轮询）' }))
   assert.ok(view.find({ label: '合成摘要邮件' }))
   await view.unmount()

@@ -26,16 +26,37 @@ export type ProxyConnectOptions = {
   targetHost: string
   targetPort: number
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
-/** Mask credentials embedded inside proxy URLs before logging or throwing errors. */
+/** Mask credentials embedded inside proxy URLs (with or without scheme) and auth headers. */
 export function sanitizeProxyString(text: string): string {
   return text
     .replace(/((?:https?|socks5h?|socks):\/\/)([^/@\s]+)@/gi, '$1***@')
+    .replace(/(^|[\s"'`(])([^/@\s"'`:]+(?::[^/@\s"'`]*)?)@([A-Za-z0-9.\-[\]:]+)/g, '$1***@$3')
     .replace(/(Proxy-Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, '$1***')
 }
 
-/** Parse and validate an explicit HTTP(S) CONNECT or SOCKS5 proxy URL. */
+function extractExplicitPort(candidate: string): number | null {
+  const withoutScheme = candidate.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+  const authority = withoutScheme.split(/[/?#]/, 1)[0] ?? ''
+  const atIndex = authority.lastIndexOf('@')
+  const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']')
+    if (close < 0) return null
+    const rest = hostPort.slice(close + 1)
+    if (!rest.startsWith(':')) return null
+    const portStr = rest.slice(1)
+    return /^\d+$/.test(portStr) ? Number(portStr) : NaN
+  }
+  const colon = hostPort.lastIndexOf(':')
+  if (colon < 0) return null
+  const portStr = hostPort.slice(colon + 1)
+  return /^\d+$/.test(portStr) ? Number(portStr) : NaN
+}
+
+/** Parse and validate an explicit HTTP(S) CONNECT or SOCKS5 proxy URL without echoing raw credentials. */
 export function parseProxyUrl(raw: string): ParsedProxyConfig | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -47,7 +68,7 @@ export function parseProxyUrl(raw: string): ParsedProxyConfig | null {
   try {
     parsed = new URL(candidate)
   } catch {
-    throw new Error(`Invalid proxy URL: ${sanitizeProxyString(trimmed)}`)
+    throw new Error('Invalid proxy URL format')
   }
 
   const scheme = parsed.protocol.toLowerCase()
@@ -65,15 +86,25 @@ export function parseProxyUrl(raw: string): ParsedProxyConfig | null {
   }
 
   const defaultPort = protocol === 'socks5' ? 1080 : protocol === 'https' ? 443 : 8080
-  const port = parsed.port ? Number(parsed.port) : defaultPort
+  const explicitPort = extractExplicitPort(candidate)
+  if (explicitPort !== null && (!Number.isInteger(explicitPort) || explicitPort < 1 || explicitPort > 65535)) {
+    throw new Error('Invalid proxy port (expected 1-65535)')
+  }
+  const port = explicitPort !== null ? explicitPort : parsed.port ? Number(parsed.port) : defaultPort
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid proxy port in URL: ${sanitizeProxyString(trimmed)}`)
+    throw new Error('Invalid proxy port (expected 1-65535)')
   }
 
-  const username = parsed.username ? decodeURIComponent(parsed.username) : ''
-  const password = parsed.password ? decodeURIComponent(parsed.password) : ''
-  const hostFormatted = host.includes(':') ? `[${host}]` : host
+  let username = ''
+  let password = ''
+  try {
+    username = parsed.username ? decodeURIComponent(parsed.username) : ''
+    password = parsed.password ? decodeURIComponent(parsed.password) : ''
+  } catch {
+    throw new Error('Invalid percent-encoding in proxy credentials')
+  }
 
+  const hostFormatted = host.includes(':') ? `[${host}]` : host
   return {
     protocol,
     host,
@@ -86,24 +117,34 @@ export function parseProxyUrl(raw: string): ParsedProxyConfig | null {
 
 class SocketChunkReader {
   private readonly socket: net.Socket | tls.TLSSocket
+  private readonly signal?: AbortSignal
   private buf: Buffer = Buffer.alloc(0)
   private waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
   private endedError: Error | null = null
   private detached = false
 
-  constructor(socket: net.Socket | tls.TLSSocket) {
+  constructor(socket: net.Socket | tls.TLSSocket, signal?: AbortSignal) {
     this.socket = socket
+    this.signal = signal
     this.onData = this.onData.bind(this)
     this.onError = this.onError.bind(this)
     this.onClose = this.onClose.bind(this)
+    this.onAbort = this.onAbort.bind(this)
     socket.on('data', this.onData)
     socket.on('error', this.onError)
     socket.on('close', this.onClose)
+    if (signal) {
+      if (signal.aborted) {
+        this.failAll(new Error('Proxy handshake aborted'))
+      } else {
+        signal.addEventListener('abort', this.onAbort, { once: true })
+      }
+    }
   }
 
   private onData(chunk: Buffer): void {
     if (this.detached) return
-    this.buf = Buffer.concat([this.buf, chunk])
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
     const pending = this.waiters.splice(0, this.waiters.length)
     for (const waiter of pending) waiter.resolve()
   }
@@ -118,8 +159,14 @@ class SocketChunkReader {
     this.failAll(new Error('Proxy connection closed unexpectedly'))
   }
 
+  private onAbort(): void {
+    if (this.detached) return
+    this.failAll(new Error('Proxy handshake aborted'))
+    if (!this.socket.destroyed) this.socket.destroy()
+  }
+
   private failAll(err: Error): void {
-    this.endedError = err
+    if (!this.endedError) this.endedError = err
     const pending = this.waiters.splice(0, this.waiters.length)
     for (const waiter of pending) waiter.reject(err)
   }
@@ -144,6 +191,9 @@ class SocketChunkReader {
     while (true) {
       const idx = this.buf.indexOf('\r\n\r\n')
       if (idx >= 0) {
+        if (idx > maxBytes) {
+          throw new Error('Proxy HTTP CONNECT response headers too large')
+        }
         const headerText = this.buf.subarray(0, idx).toString('utf8')
         this.buf = this.buf.subarray(idx + 4)
         return headerText
@@ -163,6 +213,7 @@ class SocketChunkReader {
     this.socket.off('data', this.onData)
     this.socket.off('error', this.onError)
     this.socket.off('close', this.onClose)
+    this.signal?.removeEventListener('abort', this.onAbort)
     if (this.buf.length > 0) {
       const remainder = this.buf
       this.buf = Buffer.alloc(0)
@@ -200,8 +251,18 @@ function encodeIpv4(ip: string): Buffer {
 
 function encodeIpv6(ip: string): Buffer {
   const [leftRaw, rightRaw] = ip.split('::')
-  const left = leftRaw ? leftRaw.split(':').filter(Boolean) : []
-  const right = rightRaw !== undefined ? (rightRaw ? rightRaw.split(':').filter(Boolean) : []) : []
+  const expandV4Tail = (parts: string[]): string[] => {
+    if (parts.length === 0) return parts
+    const last = parts[parts.length - 1]
+    if (!last.includes('.')) return parts
+    const octets = last.split('.').map((n) => Number(n))
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+    return [...parts.slice(0, -1), hi, lo]
+  }
+  const left = expandV4Tail(leftRaw ? leftRaw.split(':').filter(Boolean) : [])
+  const right =
+    rightRaw !== undefined ? expandV4Tail(rightRaw ? rightRaw.split(':').filter(Boolean) : []) : []
   const missing = rightRaw !== undefined ? Math.max(0, 8 - left.length - right.length) : 0
   const groups = [...left, ...Array<string>(missing).fill('0'), ...right]
   const out = Buffer.alloc(16)
@@ -234,13 +295,29 @@ function buildSocks5ConnectPacket(targetHost: string, targetPort: number): Buffe
 
 async function openRawSocket(
   proxy: ParsedProxyConfig,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<net.Socket | tls.TLSSocket> {
+  if (signal?.aborted) {
+    throw new Error('Proxy connection aborted')
+  }
   return await new Promise<net.Socket | tls.TLSSocket>((resolve, reject) => {
     let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      sock.destroy()
+      reject(new Error('Proxy connection aborted'))
+    }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
+      cleanup()
       sock.destroy()
       reject(new Error(`Proxy connection to ${proxy.host}:${proxy.port} timed out after ${timeoutMs}ms`))
     }, timeoutMs)
@@ -248,7 +325,7 @@ async function openRawSocket(
     const onConnected = () => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       resolve(sock)
     }
 
@@ -265,11 +342,16 @@ async function openRawSocket(
           )
         : net.connect({ host: proxy.host, port: proxy.port }, onConnected)
 
+    signal?.addEventListener('abort', onAbort, { once: true })
     sock.once('error', (err) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
-      reject(new Error(`Proxy connection failed (${proxy.host}:${proxy.port}): ${sanitizeProxyString(err.message)}`))
+      cleanup()
+      reject(
+        new Error(
+          `Proxy connection failed (${proxy.host}:${proxy.port}): ${sanitizeProxyString(err.message)}`
+        )
+      )
     })
   })
 }
@@ -278,9 +360,10 @@ async function negotiateSocks5(
   socket: net.Socket,
   proxy: ParsedProxyConfig,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  signal?: AbortSignal
 ): Promise<void> {
-  const reader = new SocketChunkReader(socket)
+  const reader = new SocketChunkReader(socket, signal)
   try {
     const hasAuth = proxy.username.length > 0 || proxy.password.length > 0
     const greeting = hasAuth
@@ -353,9 +436,10 @@ async function negotiateHttpConnect(
   socket: net.Socket | tls.TLSSocket,
   proxy: ParsedProxyConfig,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  signal?: AbortSignal
 ): Promise<void> {
-  const reader = new SocketChunkReader(socket)
+  const reader = new SocketChunkReader(socket, signal)
   try {
     const authority = targetHost.includes(':')
       ? `[${targetHost}]:${targetPort}`
@@ -407,16 +491,37 @@ export async function connectViaProxy(
   }
 
   const timeoutMs = options.timeoutMs ?? 15_000
-  const sock = await openRawSocket(proxy, timeoutMs)
+  const sock = await openRawSocket(proxy, timeoutMs, options.signal)
 
   let timer: ReturnType<typeof setTimeout> | null = null
+  const handshakeAbort = new AbortController()
+  const onOuterAbort = () => {
+    handshakeAbort.abort()
+    sock.destroy()
+  }
+  options.signal?.addEventListener('abort', onOuterAbort, { once: true })
+
   try {
     await Promise.race([
       proxy.protocol === 'socks5'
-        ? negotiateSocks5(sock as net.Socket, proxy, options.targetHost, options.targetPort)
-        : negotiateHttpConnect(sock, proxy, options.targetHost, options.targetPort),
+        ? negotiateSocks5(
+            sock as net.Socket,
+            proxy,
+            options.targetHost,
+            options.targetPort,
+            handshakeAbort.signal
+          )
+        : negotiateHttpConnect(
+            sock,
+            proxy,
+            options.targetHost,
+            options.targetPort,
+            handshakeAbort.signal
+          ),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          handshakeAbort.abort()
+          sock.destroy()
           reject(new Error(`Proxy handshake timed out after ${timeoutMs}ms`))
         }, timeoutMs)
       })
@@ -427,5 +532,6 @@ export async function connectViaProxy(
     throw err
   } finally {
     if (timer) clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onOuterAbort)
   }
 }

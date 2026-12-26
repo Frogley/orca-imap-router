@@ -35,10 +35,11 @@ export type EffectiveModeReason =
   | 'server_supports_idle'
   | 'server_no_idle'
   | 'idle_rejected'
+  | 'multi_folder_poll'
 
 export type ImapSessionClientLike = {
   readonly supportsIdle: boolean
-  connect(): Promise<void>
+  connect(signal?: AbortSignal): Promise<void>
   login(username: string, password: string, sendImapId: boolean): Promise<void>
   examine(folder: string): Promise<ImapExamineResult>
   idle(signal: AbortSignal, timeoutMs?: number): Promise<ImapIdleResult>
@@ -66,6 +67,8 @@ export type ImapSessionSnapshot = {
   syncMode: SyncMode
   effectiveMode: EffectiveSyncMode
   effectiveModeReason: EffectiveModeReason
+  watchedFolders: readonly string[]
+  idleFolder: string | null
   idleSupported: boolean | null
   attempt: number
   lastError: string | null
@@ -107,9 +110,11 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function isAuthenticationError(err: unknown): boolean {
-  if (err instanceof ImapError && err.code === 'auth_failed') return true
+  if (err instanceof ImapError) return err.code === 'auth_failed'
   const message = err instanceof Error ? err.message : String(err)
-  return /AUTHENTICATIONFAILED|INVALID CREDENTIALS|LOGIN FAILED|AUTH.*FAILED/i.test(message)
+  return /AUTHENTICATIONFAILED|AUTHORIZATIONFAILED|INVALID CREDENTIALS|BAD PASSWORD|WRONG PASSWORD/i.test(
+    message
+  )
 }
 
 function isIdleRejectionError(err: unknown): boolean {
@@ -120,22 +125,26 @@ function isIdleRejectionError(err: unknown): boolean {
   return /IDLE rejected/i.test(message)
 }
 
-function resolveInitialEffectiveMode(syncMode: SyncMode): {
+function resolveInitialEffectiveMode(syncMode: SyncMode, folderCount: number): {
   mode: EffectiveSyncMode
   reason: EffectiveModeReason
 } {
   if (syncMode === 'manual') return { mode: 'manual', reason: 'manual_only' }
   if (syncMode === 'poll') return { mode: 'poll', reason: 'configured_poll' }
+  if (folderCount > 1) return { mode: 'poll', reason: 'multi_folder_poll' }
   return { mode: 'poll', reason: 'server_no_idle' }
 }
 
 /**
  * Manages the lifecycle of one IMAP account connection: connect, authenticate,
- * examine folders, choose IDLE vs polling honestly from CAPABILITY, exponential
- * backoff with jitter, auth failure pause, and fast AbortSignal teardown.
+ * examine folders, choose IDLE vs polling honestly from CAPABILITY and folder count,
+ * enforce configured fallback poll deadlines, reset backoff only after initial sync
+ * succeeds, release failed sockets before sleeping, pause on definitive auth failures,
+ * and tear down immediately on AbortSignal.
  */
 export class ImapSessionManager {
   private readonly config: ImapSessionConfig
+  private readonly folders: readonly string[]
   private readonly pollIntervalMs: number
   private readonly idleRefreshMs: number
   private readonly backoffMs: readonly number[]
@@ -148,6 +157,7 @@ export class ImapSessionManager {
   private state: SessionState = 'stopped'
   private effectiveMode: EffectiveSyncMode
   private effectiveModeReason: EffectiveModeReason
+  private idleFolder: string | null = null
   private idleSupported: boolean | null = null
   private attempt = 0
   private lastError: string | null = null
@@ -176,6 +186,7 @@ export class ImapSessionManager {
       )
     }
     this.config = config
+    this.folders = config.folders.length > 0 ? [...config.folders] : ['INBOX']
     this.pollIntervalMs = minutes * 60 * 1000
     this.idleRefreshMs = config.idleRefreshMs ?? DEFAULT_IDLE_REFRESH_MS
     this.backoffMs = config.backoffMs ?? DEFAULT_BACKOFF_MS
@@ -185,7 +196,7 @@ export class ImapSessionManager {
     this.randomFn = deps.random ?? Math.random
     this.nowFn = deps.now ?? Date.now
 
-    const initial = resolveInitialEffectiveMode(config.syncMode)
+    const initial = resolveInitialEffectiveMode(config.syncMode, this.folders.length)
     this.effectiveMode = initial.mode
     this.effectiveModeReason = initial.reason
   }
@@ -196,6 +207,8 @@ export class ImapSessionManager {
       syncMode: this.config.syncMode,
       effectiveMode: this.effectiveMode,
       effectiveModeReason: this.effectiveModeReason,
+      watchedFolders: [...this.folders],
+      idleFolder: this.idleFolder,
       idleSupported: this.idleSupported,
       attempt: this.attempt,
       lastError: this.lastError,
@@ -215,6 +228,17 @@ export class ImapSessionManager {
       this.backoffMs[Math.min(Math.max(0, attemptIndex), this.backoffMs.length - 1)] ?? 5_000
     const jitterFactor = 0.8 + Math.max(0, Math.min(1, this.randomFn())) * 0.4
     return Math.round(base * jitterFactor)
+  }
+
+  private async releaseClient(client: ImapSessionClientLike, forceDestroy: boolean): Promise<void> {
+    if (this.activeClient === client) {
+      this.activeClient = null
+    }
+    if (forceDestroy) {
+      client.destroy()
+      return
+    }
+    await client.close().catch(() => client.destroy())
   }
 
   /** Start the session loop until stopped, aborted, or auth_failed. */
@@ -242,6 +266,7 @@ export class ImapSessionManager {
     if (this.config.syncMode === 'manual') {
       this.effectiveMode = 'manual'
       this.effectiveModeReason = 'manual_only'
+      this.idleFolder = null
       this.transition('stopped')
       cleanupExternal()
       this.runController = null
@@ -272,20 +297,20 @@ export class ImapSessionManager {
     }
     if (this.state !== 'auth_failed') {
       this.nextRetryAt = null
+      this.idleFolder = null
       this.transition('stopped')
     }
   }
 
   private async runLoop(signal: AbortSignal): Promise<void> {
-    const folders = this.config.folders.length > 0 ? this.config.folders : ['INBOX']
-
     while (!signal.aborted) {
       const client = this.deps.createClient(this.config)
       this.activeClient = client
+      let released = false
       try {
         this.nextRetryAt = null
         this.transition('connecting')
-        await client.connect()
+        await client.connect(signal)
         if (signal.aborted) break
 
         this.transition('authenticating')
@@ -296,37 +321,44 @@ export class ImapSessionManager {
         this.updateEffectiveMode(client.supportsIdle)
 
         this.transition('examining')
-        for (const folder of folders) {
+        for (const folder of this.folders) {
           await client.examine(folder)
           if (signal.aborted) break
         }
         if (signal.aborted) break
 
+        this.transition('ready')
+        await this.syncFolders(client, 'initial', signal)
+        if (signal.aborted) break
+
+        // Reset backoff only after initial connect + examine + first sync all succeed.
         this.attempt = 0
         this.lastError = null
-        this.transition('ready')
-
-        await this.syncFolders(client, folders, 'initial', signal)
-        if (signal.aborted) break
+        let nextPollAt = this.nowFn() + this.pollIntervalMs
 
         while (!signal.aborted) {
           if (this.effectiveMode === 'idle') {
             this.transition('idling')
+            const msUntilPoll = Math.max(1, nextPollAt - this.nowFn())
+            const idleWindowMs = Math.min(this.idleRefreshMs, msUntilPoll)
             try {
-              const idleResult = await client.idle(signal, this.idleRefreshMs)
+              const idleResult = await client.idle(signal, idleWindowMs)
               if (signal.aborted || idleResult === 'aborted') break
-              await this.syncFolders(
-                client,
-                folders,
-                idleResult === 'new_mail' ? 'idle' : 'poll',
-                signal
-              )
+              const now = this.nowFn()
+              const syncReason = idleResult === 'new_mail' ? 'idle' : 'poll'
+              if (idleResult === 'new_mail' || now >= nextPollAt) {
+                await this.syncFolders(client, syncReason, signal)
+                if (this.nowFn() >= nextPollAt) {
+                  nextPollAt = this.nowFn() + this.pollIntervalMs
+                }
+              }
             } catch (err) {
               if (signal.aborted) break
               if (isIdleRejectionError(err)) {
                 this.idleRejected = true
                 this.effectiveMode = 'poll'
                 this.effectiveModeReason = 'idle_rejected'
+                this.idleFolder = null
                 this.transition('polling')
                 continue
               }
@@ -334,17 +366,24 @@ export class ImapSessionManager {
             }
           } else {
             this.transition('polling')
-            await this.sleepFn(this.pollIntervalMs, signal)
+            const waitMs = Math.max(0, nextPollAt - this.nowFn())
+            await this.sleepFn(waitMs > 0 ? waitMs : this.pollIntervalMs, signal)
             if (signal.aborted) break
-            await this.syncFolders(client, folders, 'poll', signal)
+            await this.syncFolders(client, 'poll', signal)
+            nextPollAt = this.nowFn() + this.pollIntervalMs
           }
         }
       } catch (err) {
         if (signal.aborted) break
         this.lastError = err instanceof Error ? err.message : String(err)
 
+        // Release failed connection before sleeping in backoff or stopping for auth_failed.
+        released = true
+        await this.releaseClient(client, true)
+
         if (isAuthenticationError(err)) {
           this.nextRetryAt = null
+          this.idleFolder = null
           this.transition('auth_failed')
           return
         }
@@ -355,17 +394,15 @@ export class ImapSessionManager {
         this.transition('reconnecting')
         await this.sleepFn(delayMs, signal)
       } finally {
-        this.activeClient = null
-        if (signal.aborted) {
-          client.destroy()
-        } else {
-          await client.close().catch(() => client.destroy())
+        if (!released) {
+          await this.releaseClient(client, signal.aborted)
         }
       }
     }
 
     if (this.state !== 'auth_failed') {
       this.nextRetryAt = null
+      this.idleFolder = null
       this.transition('stopped')
     }
   }
@@ -374,32 +411,42 @@ export class ImapSessionManager {
     if (this.config.syncMode === 'poll') {
       this.effectiveMode = 'poll'
       this.effectiveModeReason = 'configured_poll'
+      this.idleFolder = null
       return
     }
     if (this.idleRejected) {
       this.effectiveMode = 'poll'
       this.effectiveModeReason = 'idle_rejected'
+      this.idleFolder = null
+      return
+    }
+    // RFC 2177 allows IDLE on only one selected mailbox per connection; be honest for multi-folder accounts.
+    if (this.folders.length > 1) {
+      this.effectiveMode = 'poll'
+      this.effectiveModeReason = 'multi_folder_poll'
+      this.idleFolder = null
       return
     }
     if (supportsIdle) {
       this.effectiveMode = 'idle'
       this.effectiveModeReason = 'server_supports_idle'
+      this.idleFolder = this.folders[0]
     } else {
       this.effectiveMode = 'poll'
       this.effectiveModeReason = 'server_no_idle'
+      this.idleFolder = null
     }
   }
 
   private async syncFolders(
     client: ImapSessionClientLike,
-    folders: readonly string[],
     reason: 'initial' | 'idle' | 'poll',
     signal: AbortSignal
   ): Promise<void> {
     this.lastCheckAt = new Date(this.nowFn()).toISOString()
-    for (const folder of folders) {
+    for (const folder of this.folders) {
       if (signal.aborted) return
-      if (folders.length > 1) {
+      if (this.folders.length > 1) {
         await client.examine(folder)
       }
       if (this.hooks.onSyncTick) {

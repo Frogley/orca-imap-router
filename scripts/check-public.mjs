@@ -46,7 +46,11 @@ const TEXT_EXTENSIONS = new Set([
   '.json',
   '.md',
   '.yml',
-  '.yaml'
+  '.yaml',
+  '.eml',
+  '.mbox',
+  '.msg',
+  '.txt'
 ])
 
 const errors = []
@@ -170,7 +174,11 @@ function checkGitTrackedFiles() {
 
 function checkImports(relPath, content) {
   if (!relPath.startsWith('src/') && !relPath.startsWith('scripts/')) return
-  const importRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g
+  const importPatterns = [
+    /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+  ]
   const isCoreFile =
     relPath === 'src/types.ts' ||
     relPath === 'src/contracts.ts' ||
@@ -179,19 +187,21 @@ function checkImports(relPath, content) {
     relPath === 'src/diagnostics.test.ts' ||
     relPath.startsWith('src/mail/')
 
-  let match
-  while ((match = importRe.exec(content)) !== null) {
-    const spec = match[1]
-    if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('node:')) {
-      continue
-    }
-    if (ALLOWED_ORCA_IMPORTS.has(spec)) {
-      if (isCoreFile) {
-        fail(`${relPath} is a pure core module and must not import "${spec}"`)
+  for (const importRe of importPatterns) {
+    let match
+    while ((match = importRe.exec(content)) !== null) {
+      const spec = match[1]
+      if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('node:')) {
+        continue
       }
-      continue
+      if (ALLOWED_ORCA_IMPORTS.has(spec)) {
+        if (isCoreFile) {
+          fail(`${relPath} is a pure core module and must not import "${spec}"`)
+        }
+        continue
+      }
+      fail(`${relPath} imports disallowed external package "${spec}"`)
     }
-    fail(`${relPath} imports disallowed external package "${spec}"`)
   }
 }
 

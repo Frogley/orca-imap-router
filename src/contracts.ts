@@ -93,7 +93,6 @@ const FORBIDDEN_REMOVED_FIELDS = new Set([
 ])
 
 const SHA256_RE = /^[0-9a-f]{64}$/
-const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/
 
@@ -121,12 +120,84 @@ function isPositiveSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
 }
 
-function isValidIsoTimestamp(value: unknown): value is string {
+const ALLOWED_MAIL_META_KEYS = new Set([
+  'schemaVersion',
+  'archiveId',
+  'archivedAt',
+  'truncated',
+  'truncationReason',
+  'source',
+  'message',
+  'body',
+  'attachments',
+  'inlineParts',
+  'links',
+  'matchedRuleId',
+  'warnings'
+])
+const ALLOWED_SOURCE_KEYS = new Set(['accountId', 'folderId', 'folder', 'uidValidity', 'uid'])
+const ALLOWED_MESSAGE_KEYS = new Set(['messageId', 'subject', 'from', 'headerDate', 'internalDate'])
+const ALLOWED_FROM_KEYS = new Set(['name', 'address'])
+const ALLOWED_BODY_KEYS = new Set(['plainTextPath', 'htmlPath'])
+const ALLOWED_ATTACHMENT_KEYS = new Set([
+  'partId',
+  'originalFilename',
+  'relativePath',
+  'contentType',
+  'sizeBytes',
+  'sha256'
+])
+const ALLOWED_INLINE_KEYS = new Set([...ALLOWED_ATTACHMENT_KEYS, 'contentId'])
+const ALLOWED_LINK_KEYS = new Set(['url', 'source', 'label'])
+
+function rejectUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  prefix: string,
+  errors: string[]
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      errors.push(`${prefix ? `${prefix}.${key}` : key}: unexpected additional property`)
+    }
+  }
+}
+
+function isExactStringIn(value: unknown, set: ReadonlySet<string>): value is string {
+  return typeof value === 'string' && set.has(value)
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false
+  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false
+  const dt = new Date(Date.UTC(year, month - 1, day))
   return (
-    typeof value === 'string' &&
-    ISO_DATE_TIME_RE.test(value) &&
-    Number.isFinite(Date.parse(value))
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
   )
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const match = value.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/
+  )
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  const second = Number(match[6])
+  if (!isValidCalendarDate(year, month, day)) return false
+  if (hour > 23 || minute > 59 || second > 59) return false
+  if (match[8] !== undefined && match[9] !== undefined) {
+    const tzHour = Number(match[8])
+    const tzMinute = Number(match[9])
+    if (tzHour > 23 || tzMinute > 59) return false
+  }
+  return Number.isFinite(Date.parse(value))
 }
 
 function scanForbiddenFields(
@@ -234,7 +305,7 @@ function validateProxyConfig(value: unknown, errors: string[]): ProxyConfig | un
     errors.push('proxy: must be an object')
     return undefined
   }
-  if (!VALID_PROXY_PROTOCOLS.has(String(value.protocol))) {
+  if (!isExactStringIn(value.protocol, VALID_PROXY_PROTOCOLS)) {
     errors.push('proxy.protocol: must be http, https, or socks5')
   }
   if (!isNonEmptyString(value.host) || CONTROL_CHAR_RE.test(value.host) || /\s/.test(value.host)) {
@@ -289,14 +360,14 @@ export function validateAccountConfig(input: unknown): ValidationResult<AccountC
   if (!isNonEmptyString(input.id)) errors.push('id: must be a non-empty string')
   if (!isNonEmptyString(input.label)) errors.push('label: must be a non-empty string')
   if (typeof input.enabled !== 'boolean') errors.push('enabled: must be a boolean')
-  if (!VALID_PROVIDER_PRESETS.has(String(input.preset))) {
+  if (!isExactStringIn(input.preset, VALID_PROVIDER_PRESETS)) {
     errors.push('preset: unsupported provider preset')
   }
   if (!isNonEmptyString(input.host) || CONTROL_CHAR_RE.test(input.host) || /\s/.test(input.host)) {
     errors.push('host: must be a valid non-empty host')
   }
   if (!isSafePort(input.port)) errors.push('port: must be an integer between 1 and 65535')
-  if (!VALID_TLS_MODES.has(String(input.tlsMode))) {
+  if (!isExactStringIn(input.tlsMode, VALID_TLS_MODES)) {
     errors.push('tlsMode: must be tls or starttls')
   }
   if (!isNonEmptyString(input.username) || CONTROL_CHAR_RE.test(input.username)) {
@@ -306,7 +377,7 @@ export function validateAccountConfig(input: unknown): ValidationResult<AccountC
     errors.push('secretRef: must be a non-empty secret reference')
   }
   if (typeof input.sendImapId !== 'boolean') errors.push('sendImapId: must be a boolean')
-  if (!VALID_SYNC_MODES.has(String(input.syncMode))) {
+  if (!isExactStringIn(input.syncMode, VALID_SYNC_MODES)) {
     errors.push('syncMode: must be auto, poll, or manual')
   }
   if (
@@ -387,7 +458,7 @@ function validateDispatchTarget(value: unknown, errors: string[]): void {
   }
   if (kind === 'bot') {
     if (!isNonEmptyString(value.botName)) errors.push('target.botName: must be a non-empty string')
-    if (!VALID_BOT_CHAT_MODES.has(String(value.chatMode))) {
+    if (!isExactStringIn(value.chatMode, VALID_BOT_CHAT_MODES)) {
       errors.push('target.chatMode: must be new, home, or existing')
     }
     if (value.chatMode === 'existing' && !isNonEmptyString(value.chatId)) {
@@ -539,13 +610,13 @@ export function validateDispatchRecord(input: unknown): ValidationResult<Dispatc
   if (!isNonEmptyString(input.metaPath)) errors.push('metaPath: must be a non-empty path')
   if (!isNonEmptyString(input.ruleId)) errors.push('ruleId: must be a non-empty string')
   if (!isNonEmptyString(input.targetId)) errors.push('targetId: must be a non-empty string')
-  if (!VALID_TARGET_KINDS.has(String(input.targetKind))) {
+  if (!isExactStringIn(input.targetKind, VALID_TARGET_KINDS)) {
     errors.push('targetKind: unsupported target kind')
   }
-  if (!VALID_DISPATCH_STATUSES.has(String(input.status))) {
+  if (!isExactStringIn(input.status, VALID_DISPATCH_STATUSES)) {
     errors.push('status: unsupported dispatch status')
   }
-  if (!VALID_MARK_AS_READ_STATUSES.has(String(input.markAsReadStatus))) {
+  if (!isExactStringIn(input.markAsReadStatus, VALID_MARK_AS_READ_STATUSES)) {
     errors.push('markAsReadStatus: unsupported markAsReadStatus')
   }
   if (input.markAsReadError !== null && typeof input.markAsReadError !== 'string') {
@@ -575,6 +646,12 @@ function validateAttachmentItem(
     errors.push(`${prefix}: must be an object`)
     return
   }
+  rejectUnknownKeys(
+    item,
+    requireContentIdField ? ALLOWED_INLINE_KEYS : ALLOWED_ATTACHMENT_KEYS,
+    prefix,
+    errors
+  )
   if (!isNonEmptyString(item.partId)) errors.push(`${prefix}.partId: must be a non-empty string`)
   if (item.originalFilename !== null && typeof item.originalFilename !== 'string') {
     errors.push(`${prefix}.originalFilename: must be string or null`)
@@ -601,6 +678,7 @@ function validateLinkItem(item: unknown, prefix: string, errors: string[]): void
     errors.push(`${prefix}: must be an object`)
     return
   }
+  rejectUnknownKeys(item, ALLOWED_LINK_KEYS, prefix, errors)
   if (typeof item.url !== 'string') {
     errors.push(`${prefix}.url: must be a valid http(s) URL`)
   } else {
@@ -626,6 +704,7 @@ export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1>
   if (!isRecord(input)) {
     return { ok: false, errors: ['mailMeta: must be an object'] }
   }
+  rejectUnknownKeys(input, ALLOWED_MAIL_META_KEYS, 'mailMeta', errors)
   scanForbiddenFields(input, 'mailMeta', errors)
   validateSchemaVersion(input, ARCHIVE_SCHEMA_VERSION, errors)
 
@@ -646,6 +725,7 @@ export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1>
   if (!isRecord(input.source)) {
     errors.push('source: must be an object')
   } else {
+    rejectUnknownKeys(input.source, ALLOWED_SOURCE_KEYS, 'source', errors)
     if (!isNonEmptyString(input.source.accountId)) errors.push('source.accountId: required')
     if (!isNonEmptyString(input.source.folderId)) errors.push('source.folderId: required')
     if (!isNonEmptyString(input.source.folder)) errors.push('source.folder: required')
@@ -660,6 +740,7 @@ export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1>
   if (!isRecord(input.message)) {
     errors.push('message: must be an object')
   } else {
+    rejectUnknownKeys(input.message, ALLOWED_MESSAGE_KEYS, 'message', errors)
     if (input.message.messageId !== null && typeof input.message.messageId !== 'string') {
       errors.push('message.messageId: must be string or null')
     }
@@ -669,6 +750,7 @@ export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1>
     if (!isRecord(input.message.from)) {
       errors.push('message.from: must be an object')
     } else {
+      rejectUnknownKeys(input.message.from, ALLOWED_FROM_KEYS, 'message.from', errors)
       if (typeof input.message.from.name !== 'string') errors.push('message.from.name: must be a string')
       if (typeof input.message.from.address !== 'string') {
         errors.push('message.from.address: must be a string')
@@ -685,6 +767,7 @@ export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1>
   if (!isRecord(input.body)) {
     errors.push('body: must be an object')
   } else {
+    rejectUnknownKeys(input.body, ALLOWED_BODY_KEYS, 'body', errors)
     if (
       input.body.plainTextPath !== null &&
       (typeof input.body.plainTextPath !== 'string' || !isSafeRelativePath(input.body.plainTextPath))

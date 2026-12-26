@@ -6,6 +6,7 @@ import {
 
 export const MAX_BODYSTRUCTURE_DEPTH = 32
 export const MAX_BODYSTRUCTURE_PARTS = 256
+const MAX_SKIP_DEPTH = 4096
 
 export type MailPartSummary = {
   partId: string
@@ -41,6 +42,12 @@ type SexpNode =
   | { kind: 'string'; value: string; bytes?: Uint8Array }
   | { kind: 'list'; items: SexpNode[] }
 
+type ParserCheckpoint = {
+  segIndex: number
+  offset: number
+  nodeCount: number
+}
+
 class ParserState {
   readonly segments: readonly ImapFrameSegment[]
   segIndex = 0
@@ -49,6 +56,20 @@ class ParserState {
 
   constructor(segments: readonly ImapFrameSegment[]) {
     this.segments = segments
+  }
+
+  checkpoint(): ParserCheckpoint {
+    return {
+      segIndex: this.segIndex,
+      offset: this.offset,
+      nodeCount: this.nodeCount
+    }
+  }
+
+  restore(cp: ParserCheckpoint): void {
+    this.segIndex = cp.segIndex
+    this.offset = cp.offset
+    this.nodeCount = cp.nodeCount
   }
 
   peekSegment(): ImapFrameSegment | null {
@@ -144,6 +165,65 @@ class ParserState {
       this.offset += 1
     }
     return out
+  }
+
+  /** Skip a balanced S-expression without allocating AST nodes (used for graceful degradation). */
+  skipValue(): boolean {
+    this.skipWhitespace()
+    const seg = this.peekSegment()
+    if (!seg) return false
+    if (seg.kind === 'literal') {
+      this.segIndex += 1
+      this.offset = 0
+      return true
+    }
+    const ch = seg.text[this.offset]
+    if (ch === '"') {
+      try {
+        this.readQuotedString()
+        return true
+      } catch {
+        return false
+      }
+    }
+    if (ch !== '(') {
+      return this.readAtom(true).length > 0
+    }
+
+    let depth = 0
+    let inQuotes = false
+    let escaped = false
+    while (true) {
+      const cur = this.peekSegment()
+      if (!cur) return false
+      if (cur.kind === 'literal') {
+        if (inQuotes) return false
+        this.segIndex += 1
+        this.offset = 0
+        continue
+      }
+      const c = cur.text[this.offset]
+      this.offset += 1
+      if (inQuotes) {
+        if (escaped) {
+          escaped = false
+        } else if (c === '\\') {
+          escaped = true
+        } else if (c === '"') {
+          inQuotes = false
+        }
+        continue
+      }
+      if (c === '"') {
+        inQuotes = true
+      } else if (c === '(') {
+        depth += 1
+        if (depth > MAX_SKIP_DEPTH) return false
+      } else if (c === ')') {
+        depth -= 1
+        if (depth === 0) return true
+      }
+    }
   }
 
   readNode(depth: number): SexpNode {
@@ -282,22 +362,20 @@ function walkBodyStructure(
 
   let extOffset = 7
   if (contentType === 'message/rfc822') {
-    // Envelope (7), nested body (8), line count (9), then MD5/disposition/lang/loc.
     extOffset = 10
   } else if (primaryType === 'text') {
-    // Line count sits at index 7 before extensions.
     extOffset = 8
   }
 
-  // Standard extension order after body-fld-lines (if present): MD5, disposition, language, location.
   const dispNode = node.items[extOffset + 1]
   const dispositionInfo = parseDisposition(dispNode)
 
   const rawFilename = dispositionInfo.params.filename ?? bodyParams.name ?? null
   const decodedFilename = rawFilename ? decodeMimeWords(rawFilename).trim() : ''
+  const resolvedPartId = partId || '1'
 
   parts.push({
-    partId: partId || '1',
+    partId: resolvedPartId,
     contentType,
     disposition: dispositionInfo.kind,
     filename: decodedFilename || null,
@@ -305,9 +383,8 @@ function walkBodyStructure(
     contentId
   })
 
-  // Recursively inspect embedded message/rfc822 bodies when available.
   if (contentType === 'message/rfc822' && node.items[8]?.kind === 'list') {
-    const nestedId = partId ? `${partId}.1` : '1'
+    const nestedId = `${resolvedPartId}.1`
     walkBodyStructure(node.items[8], nestedId, depth + 1, parts)
   }
 }
@@ -346,13 +423,11 @@ export function parseBodyStructure(
   }
 }
 
-function normalizeSectionKey(name: string): string {
-  return name.toUpperCase().replace(/<\d+>$/, '')
-}
-
 /**
- * Parse an untagged `* <seq> FETCH (...)` response using exact literal binding
- * so BODYSTRUCTURE literals never collide with header or body literals.
+ * Parse an untagged `* <seq> FETCH (...)` response using exact literal binding.
+ * - Preserves `<origin>` partial offsets so `BODY[]<15>` is never treated as a full `BODY[]`.
+ * - Rejects duplicate/conflicting UID, BODY[], or header literals.
+ * - Degrades oversized BODYSTRUCTURE values to `structureStatus: 'unknown'` without dropping the frame.
  */
 export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFetchAttributes | null {
   const parser = new ParserState(segments)
@@ -374,6 +449,8 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
   let bodyStructure: BodyStructureResult = { structureStatus: 'unknown', parts: [] }
   let headerBytes: Uint8Array | null = null
   let bodyBytes: Uint8Array | null = null
+  let sawHeaderAttr = false
+  let sawBodyAttr = false
 
   while (true) {
     parser.skipWhitespace()
@@ -386,15 +463,15 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
 
     const attrNameRaw = parser.readSectionAtom()
     if (!attrNameRaw) return null
-    const attrName = normalizeSectionKey(attrNameRaw)
+    const attrName = attrNameRaw.toUpperCase()
     parser.skipWhitespace()
 
     if (attrName === 'UID') {
       const val = parser.readNode(0)
       const parsed = nodeAsInt(val)
-      if (parsed !== null && parsed >= 1 && parsed <= 0xffffffff) {
-        uid = parsed
-      }
+      if (parsed === null || parsed < 1 || parsed > 0xffffffff) return null
+      if (uid !== null && uid !== parsed) return null
+      uid = parsed
       continue
     }
 
@@ -423,31 +500,48 @@ export function parseFetchFrame(segments: readonly ImapFrameSegment[]): ParsedFe
     }
 
     if (attrName === 'BODYSTRUCTURE' || attrName === 'BODY') {
+      const cp = parser.checkpoint()
       try {
         const val = parser.readNode(0)
         bodyStructure = parseBodyStructureSexp(val)
       } catch {
-        return null
+        // Degrade oversized BODYSTRUCTURE to unknown while preserving UID and headers.
+        parser.restore(cp)
+        if (!parser.skipValue()) return null
+        bodyStructure = { structureStatus: 'unknown', parts: [] }
       }
       continue
     }
 
-    if (attrName.startsWith('BODY[') && attrName.endsWith(']')) {
-      const val = parser.readNode(0)
-      const bytes = val.kind === 'string' ? (val.bytes ?? null) : null
+    if (attrName.startsWith('BODY[')) {
+      const cp = parser.checkpoint()
+      let bytes: Uint8Array | null = null
+      try {
+        const val = parser.readNode(0)
+        bytes = val.kind === 'string' ? (val.bytes ?? null) : null
+      } catch {
+        parser.restore(cp)
+        if (!parser.skipValue()) return null
+      }
       if (attrName === 'BODY[]') {
+        if (sawBodyAttr) return null
+        sawBodyAttr = true
         bodyBytes = bytes
-      } else if (attrName.startsWith('BODY[HEADER.FIELDS')) {
+      } else if (attrName.endsWith(']') && attrName.startsWith('BODY[HEADER.FIELDS')) {
+        if (sawHeaderAttr) return null
+        sawHeaderAttr = true
         headerBytes = bytes
       }
+      // Partial responses such as `BODY[]<15>` are intentionally ignored for full-message reads.
       continue
     }
 
-    // Consume any other unrecognized attribute value safely.
+    const cp = parser.checkpoint()
     try {
       parser.readNode(0)
     } catch {
-      return null
+      parser.restore(cp)
+      if (!parser.skipValue()) return null
     }
   }
 

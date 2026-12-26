@@ -476,32 +476,127 @@ export function parseHeaderParams(headerValue: string | undefined): {
   return { value: mainValue, params: decodeRfc2231Params(entries) }
 }
 
-/** Parse a single From address header into `{ name, address }`. */
+const DEFAULT_MAX_FILENAME_BYTES = 240
+
+function truncateUtf8Safe(text: string, maxChars: number, maxBytes: number): string {
+  const codePoints = Array.from(text)
+  let out = ''
+  let usedChars = 0
+  let usedBytes = 0
+  for (const cp of codePoints) {
+    const charUnits = cp.length
+    const byteLen = new TextEncoder().encode(cp).length
+    if (usedChars + charUnits > maxChars || usedBytes + byteLen > maxBytes) break
+    out += cp
+    usedChars += charUnits
+    usedBytes += byteLen
+  }
+  return out
+}
+
+function findAngleAddressOutsideQuotes(rawFrom: string): {
+  namePart: string
+  addrPart: string
+  trailingPart: string
+} | null {
+  let inQuotes = false
+  let escaped = false
+  let openIdx = -1
+  let closeIdx = -1
+  let candidate: { openIdx: number; closeIdx: number } | null = null
+
+  for (let i = 0; i < rawFrom.length; i++) {
+    const ch = rawFrom[i]
+    if (inQuotes) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inQuotes = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+      continue
+    }
+    if (ch === '<') {
+      openIdx = i
+      closeIdx = -1
+      continue
+    }
+    if (ch === '>' && openIdx >= 0) {
+      closeIdx = i
+      candidate = { openIdx, closeIdx }
+      openIdx = -1
+    }
+  }
+
+  if (!candidate) return null
+  return {
+    namePart: rawFrom.slice(0, candidate.openIdx),
+    addrPart: rawFrom.slice(candidate.openIdx + 1, candidate.closeIdx),
+    trailingPart: rawFrom.slice(candidate.closeIdx + 1)
+  }
+}
+
+function unquoteDisplayName(rawName: string): string {
+  const trimmed = rawName.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\(["\\])/g, '$1')
+      .trim()
+  }
+  return trimmed
+}
+
+/**
+ * Parse a single From address header into `{ name, address }`.
+ * Scans angle brackets outside RFC 5322 quoted strings and before decoding RFC 2047 words
+ * so spoofed addresses inside display names are never misclassified as the sender mailbox.
+ */
 export function parseAddressHeader(rawFrom: string | undefined): {
   name: string
   address: string
 } {
   if (!rawFrom) return { name: '', address: '' }
-  const decoded = decodeMimeWords(rawFrom).trim()
-  const angleMatch = decoded.match(/^(.*?)<([^<>@\s]+@[^<>@\s]+)>(.*)$/)
-  if (angleMatch) {
-    const rawName = (angleMatch[1] || angleMatch[3] || '')
-      .trim()
-      .replace(/^["']|["']$/g, '')
-      .trim()
+  const trimmed = rawFrom.trim()
+  const angle = findAngleAddressOutsideQuotes(trimmed)
+  if (angle) {
+    const addr = angle.addrPart.trim()
+    const validAngleAddr = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/.test(addr) || /^[^<>\s@]+@[^<>\s@]+$/.test(addr)
+    const rawName = unquoteDisplayName(angle.namePart.trim() || angle.trailingPart.trim())
+    const decodedName = decodeMimeWords(rawName).trim()
+    if (validAngleAddr) {
+      return {
+        name: decodedName,
+        address: addr.toLowerCase()
+      }
+    }
+    return { name: decodedName, address: '' }
+  }
+
+  // Quoted-only value (e.g. `"alias@example.invalid"`) has no mailbox address.
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     return {
-      name: rawName,
-      address: angleMatch[2].trim().toLowerCase()
+      name: decodeMimeWords(unquoteDisplayName(trimmed)).trim(),
+      address: ''
     }
   }
-  const bareMatch = decoded.match(/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/)
-  if (bareMatch) {
+
+  if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(trimmed)) {
     return {
       name: '',
-      address: bareMatch[1].trim().toLowerCase()
+      address: trimmed.toLowerCase()
     }
   }
-  return { name: decoded, address: '' }
+
+  return {
+    name: decodeMimeWords(trimmed).trim(),
+    address: ''
+  }
 }
 
 function splitExtension(name: string): { stem: string; ext: string } {
@@ -514,7 +609,7 @@ function splitExtension(name: string): { stem: string; ext: string } {
   return { stem: name.slice(0, lastDot), ext }
 }
 
-/** Cross-platform filename sanitizer guarding against traversal, control chars, and reserved device names. */
+/** Cross-platform filename sanitizer guarding against traversal, control chars, UTF-8 byte limits, and reserved device names. */
 export function sanitizeFilename(rawName: string | undefined, fallback = 'attachment.bin'): string {
   const decoded = decodeMimeWords(rawName ?? '').trim()
   const base = decoded.split(/[\\/]/).pop() ?? ''
@@ -531,15 +626,17 @@ export function sanitizeFilename(rawName: string | undefined, fallback = 'attach
   if (!stem) {
     return fallback
   }
-  if (WINDOWS_RESERVED_NAMES.has(stem.toLowerCase())) {
+
+  // Windows reserves device names before the first dot (e.g. `CON.backup.txt`).
+  const firstSegment = stem.split('.', 1)[0]?.trim().toLowerCase() ?? ''
+  if (WINDOWS_RESERVED_NAMES.has(firstSegment)) {
     stem = `_${stem}`
   }
 
-  const maxLen = DEFAULT_MAX_FILENAME_LENGTH
-  const maxStemLen = Math.max(1, maxLen - ext.length)
-  if (stem.length > maxStemLen) {
-    stem = stem.slice(0, maxStemLen).replace(/[. ]+$/g, '') || 'file'
-  }
+  const extBytes = new TextEncoder().encode(ext).length
+  const maxStemChars = Math.max(1, DEFAULT_MAX_FILENAME_LENGTH - ext.length)
+  const maxStemBytes = Math.max(1, DEFAULT_MAX_FILENAME_BYTES - extBytes)
+  stem = truncateUtf8Safe(stem, maxStemChars, maxStemBytes).replace(/[. ]+$/g, '') || 'file'
   cleaned = `${stem}${ext}`
   return cleaned || fallback
 }
@@ -552,11 +649,13 @@ export function deduplicateFilename(safeName: string, usedLower: Set<string>): s
     return safeName
   }
   const { stem, ext } = splitExtension(safeName)
+  const extBytes = new TextEncoder().encode(ext).length
   let counter = 2
   while (counter < 10_000) {
     const suffix = `-${counter}`
-    const maxStem = Math.max(1, DEFAULT_MAX_FILENAME_LENGTH - ext.length - suffix.length)
-    const candidate = `${stem.slice(0, maxStem)}${suffix}${ext}`
+    const maxStemChars = Math.max(1, DEFAULT_MAX_FILENAME_LENGTH - ext.length - suffix.length)
+    const maxStemBytes = Math.max(1, DEFAULT_MAX_FILENAME_BYTES - extBytes - suffix.length)
+    const candidate = `${truncateUtf8Safe(stem, maxStemChars, maxStemBytes)}${suffix}${ext}`
     const candLower = candidate.toLowerCase()
     if (!usedLower.has(candLower)) {
       usedLower.add(candLower)
@@ -628,27 +727,67 @@ function indexOfSubarray(haystack: Uint8Array, needle: Uint8Array, fromIndex = 0
 const CRLF_CRLF = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a])
 const LF_LF = new Uint8Array([0x0a, 0x0a])
 
-function splitHeaderAndBodyBytes(rawBytes: Uint8Array): {
+function looksLikeHeaderStart(rawBytes: Uint8Array): boolean {
+  const sampleEnd = Math.min(rawBytes.length, 256)
+  const firstLineLf = rawBytes.subarray(0, sampleEnd).indexOf(0x0a)
+  const firstLine = bytesToBinaryString(
+    rawBytes.subarray(0, firstLineLf >= 0 ? firstLineLf : sampleEnd)
+  ).replace(/\r$/, '')
+  return /^[A-Za-z0-9-]+:/.test(firstLine)
+}
+
+function splitHeaderAndBodyBytes(
+  rawBytes: Uint8Array,
+  allowHeaderless = false
+): {
   headerBytes: Uint8Array
   bodyBytes: Uint8Array
+  headerless: boolean
 } {
+  if (allowHeaderless) {
+    if (rawBytes.length >= 2 && rawBytes[0] === 0x0d && rawBytes[1] === 0x0a) {
+      return {
+        headerBytes: new Uint8Array(0),
+        bodyBytes: rawBytes.subarray(2),
+        headerless: true
+      }
+    }
+    if (rawBytes.length >= 1 && rawBytes[0] === 0x0a) {
+      return {
+        headerBytes: new Uint8Array(0),
+        bodyBytes: rawBytes.subarray(1),
+        headerless: true
+      }
+    }
+  }
+
   const crlf = indexOfSubarray(rawBytes, CRLF_CRLF)
   const lf = indexOfSubarray(rawBytes, LF_LF)
   if (crlf >= 0 && (lf < 0 || crlf < lf)) {
     return {
       headerBytes: rawBytes.subarray(0, crlf),
-      bodyBytes: rawBytes.subarray(crlf + 4)
+      bodyBytes: rawBytes.subarray(crlf + 4),
+      headerless: false
     }
   }
   if (lf >= 0) {
     return {
       headerBytes: rawBytes.subarray(0, lf),
-      bodyBytes: rawBytes.subarray(lf + 2)
+      bodyBytes: rawBytes.subarray(lf + 2),
+      headerless: false
+    }
+  }
+  if (allowHeaderless && !looksLikeHeaderStart(rawBytes)) {
+    return {
+      headerBytes: new Uint8Array(0),
+      bodyBytes: rawBytes,
+      headerless: true
     }
   }
   return {
     headerBytes: rawBytes,
-    bodyBytes: new Uint8Array(0)
+    bodyBytes: new Uint8Array(0),
+    headerless: false
   }
 }
 
@@ -747,8 +886,13 @@ export function parseEmailHeader(rawHeader: Uint8Array | string, uid: number): M
   }
 
   const subject = ensureDecodedHeader(rawHeaders.subject)
-  const fromRaw = ensureDecodedHeader(rawHeaders.from)
-  const from = parseAddressHeader(fromRaw)
+  // Keep quoted structure intact while locating the From mailbox address.
+  const rawFromField = rawHeaders.from ?? ''
+  const fromHasHighBytes = /[\x80-\xff]/.test(rawFromField) && typeof rawHeader !== 'string'
+  const fromPrepared = fromHasHighBytes
+    ? decodeBytesWithCharset(binaryStringToBytes(rawFromField), undefined)
+    : rawFromField
+  const from = parseAddressHeader(fromPrepared)
   const messageId = (rawHeaders['message-id'] ?? '').trim()
   const date = (rawHeaders.date ?? '').trim()
 
@@ -861,8 +1005,8 @@ export function parseEmail(raw: Uint8Array | string, uid: number): ParsedMail {
       return
     }
 
-    const { headerBytes, bodyBytes } = splitHeaderAndBodyBytes(partBytes)
-    const headers = parseHeaderBlock(bytesToBinaryString(headerBytes))
+    const { headerBytes, bodyBytes } = splitHeaderAndBodyBytes(partBytes, depth > 0)
+    const headers = headerBytes.length > 0 ? parseHeaderBlock(bytesToBinaryString(headerBytes)) : {}
     const ct = parseHeaderParams(headers['content-type'] ?? 'text/plain; charset=utf-8')
     const cd = parseHeaderParams(headers['content-disposition'])
     const mimeType = ct.value || 'text/plain'
