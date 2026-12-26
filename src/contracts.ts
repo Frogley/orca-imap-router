@@ -1,11 +1,14 @@
+import { MAX_REGEXES_PER_RULE, compileSafeRegex } from './safe-regex.ts'
 import {
   ARCHIVE_SCHEMA_VERSION,
   MAX_POLL_INTERVAL_MINUTES,
   MIN_POLL_INTERVAL_MINUTES,
   STORAGE_SCHEMA_VERSION,
   type AccountConfig,
+  type AccountEditDto,
   type ArchiveProfile,
   type CursorState,
+  type DispatchIndexPage,
   type DispatchRecord,
   type DispatchTarget,
   type FolderConfig,
@@ -14,7 +17,11 @@ import {
   type MailMetaLink,
   type MailMetaV1,
   type MatchCondition,
+  type Phase2DispatchTarget,
+  type ProcessedShard,
+  type ProcessedShardIndex,
   type ProxyConfig,
+  type RouterConfig,
   type RoutingRule
 } from './types.ts'
 
@@ -667,6 +674,39 @@ export function validateCursorState(input: unknown): ValidationResult<CursorStat
   return { ok: true, value: input as unknown as CursorState }
 }
 
+const SAFE_STORAGE_KEY_SEGMENT_RE = /^[A-Za-z0-9_-]+$/
+const MAX_PROMPT_TEMPLATE_CHARS = 32 * 1024
+
+export function isSafeStorageKeySegment(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 128 &&
+    value !== '.' &&
+    value !== '..' &&
+    SAFE_STORAGE_KEY_SEGMENT_RE.test(value)
+  )
+}
+
+export function isPhase2DispatchTarget(target: DispatchTarget): target is Phase2DispatchTarget {
+  return target.kind === 'local' || target.kind === 'bot' || target.kind === 'session'
+}
+
+export function isAbsoluteDirectoryPath(value: string): boolean {
+  if (!isNonEmptyString(value) || value.trim() !== value || CONTROL_CHAR_RE.test(value)) {
+    return false
+  }
+  if (value.startsWith('/')) {
+    const segments = value.split('/')
+    return !segments.includes('..') && !value.includes('\\')
+  }
+  // Windows drive path (e.g. C:\archive or C:/archive), rejecting relative drive paths like C:foo.
+  if (/^[A-Za-z]:[\\/]/.test(value)) {
+    const segments = value.slice(3).split(/[\\/]/)
+    return !segments.includes('..')
+  }
+  return false
+}
+
 export function validateDispatchRecord(input: unknown): ValidationResult<DispatchRecord> {
   const errors: string[] = []
   if (!isRecord(input)) {
@@ -702,9 +742,437 @@ export function validateDispatchRecord(input: unknown): ValidationResult<Dispatc
   if (!isValidIsoTimestamp(input.updatedAt)) {
     errors.push('updatedAt: must be a valid ISO 8601 timestamp')
   }
+  if (input.accountId !== undefined && !isNonEmptyString(input.accountId)) {
+    errors.push('accountId: must be a non-empty string when present')
+  }
+  if (input.folderId !== undefined && !isNonEmptyString(input.folderId)) {
+    errors.push('folderId: must be a non-empty string when present')
+  }
+  if (input.uidValidity !== undefined && !isNonNegativeSafeInt(input.uidValidity)) {
+    errors.push('uidValidity: must be a non-negative integer when present')
+  }
+  if (input.uid !== undefined && !isPositiveSafeInt(input.uid)) {
+    errors.push('uid: must be a positive integer when present')
+  }
+  if (input.attempt !== undefined && !isPositiveSafeInt(input.attempt)) {
+    errors.push('attempt: must be a positive integer when present')
+  }
+  if (input.parentRecordId !== undefined && !isNonEmptyString(input.parentRecordId)) {
+    errors.push('parentRecordId: must be a non-empty string when present')
+  }
+  if (input.requestId !== undefined && !isNonEmptyString(input.requestId)) {
+    errors.push('requestId: must be a non-empty string when present')
+  }
+  if (input.receiptId !== undefined && !isNonEmptyString(input.receiptId)) {
+    errors.push('receiptId: must be a non-empty string when present')
+  }
+  if (input.errorCode !== undefined && !isNonEmptyString(input.errorCode)) {
+    errors.push('errorCode: must be a non-empty string when present')
+  }
+  if (input.truncated !== undefined && typeof input.truncated !== 'boolean') {
+    errors.push('truncated: must be a boolean when present')
+  }
+  if (input.targetSnapshot !== undefined) {
+    const snapErrors: string[] = []
+    if (!isRecord(input.targetSnapshot)) {
+      errors.push('targetSnapshot: must be an object')
+    } else {
+      validateDispatchTarget(input.targetSnapshot, snapErrors)
+      if (snapErrors.length > 0) {
+        errors.push(...snapErrors.map((e) => `targetSnapshot.${e}`))
+      } else if (!isPhase2DispatchTarget(input.targetSnapshot as unknown as DispatchTarget)) {
+        errors.push('targetSnapshot.kind: Phase 2 only permits local, bot, or session targets')
+      }
+    }
+  }
 
   if (errors.length > 0) return { ok: false, errors }
   return { ok: true, value: input as unknown as DispatchRecord }
+}
+
+export function validatePhase2RoutingRule(
+  input: unknown,
+  options?: { regexFlags?: string }
+): ValidationResult<RoutingRule> {
+  const base = validateRoutingRule(input)
+  if (!base.ok) return base
+  const rule = base.value
+  const errors: string[] = []
+
+  if (!isPhase2DispatchTarget(rule.target)) {
+    errors.push(`target.kind: "${rule.target.kind}" is not supported in Phase 2 (allowed: local, bot, session)`)
+  } else if (rule.target.kind === 'bot') {
+    if (CONTROL_CHAR_RE.test(rule.target.botName) || rule.target.botName.startsWith('-')) {
+      errors.push('target.botName: invalid characters or leading dash')
+    }
+    if (
+      rule.target.chatMode === 'existing' &&
+      rule.target.chatId &&
+      (CONTROL_CHAR_RE.test(rule.target.chatId) || rule.target.chatId.startsWith('-'))
+    ) {
+      errors.push('target.chatId: invalid characters or leading dash')
+    }
+    if (rule.target.promptTemplate.length > MAX_PROMPT_TEMPLATE_CHARS) {
+      errors.push(`target.promptTemplate: must not exceed ${MAX_PROMPT_TEMPLATE_CHARS} characters`)
+    }
+  } else if (rule.target.kind === 'session') {
+    if (CONTROL_CHAR_RE.test(rule.target.sessionId) || rule.target.sessionId.startsWith('-')) {
+      errors.push('target.sessionId: invalid characters or leading dash')
+    }
+    if (rule.target.promptTemplate.length > MAX_PROMPT_TEMPLATE_CHARS) {
+      errors.push(`target.promptTemplate: must not exceed ${MAX_PROMPT_TEMPLATE_CHARS} characters`)
+    }
+  }
+
+  let regexCount = 0
+  const flags = options?.regexFlags ?? 'i'
+  rule.conditions.forEach((condition, index) => {
+    if (
+      (condition.field === 'subject' ||
+        condition.field === 'body' ||
+        condition.field === 'attachmentName') &&
+      condition.operator === 'regex'
+    ) {
+      regexCount += 1
+      const compiled = compileSafeRegex(condition.value, flags)
+      if (!compiled.ok) {
+        errors.push(`conditions[${index}].value: unsafe regex (${compiled.code}): ${compiled.message}`)
+      }
+    }
+  })
+  if (regexCount > MAX_REGEXES_PER_RULE) {
+    errors.push(`conditions: regex count must not exceed ${MAX_REGEXES_PER_RULE} per rule`)
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: rule }
+}
+
+export function validateArchiveProfileAbsolute(input: unknown): ValidationResult<ArchiveProfile> {
+  const base = validateArchiveProfile(input)
+  if (!base.ok) return base
+  if (!isAbsoluteDirectoryPath(base.value.rootDirectory)) {
+    return {
+      ok: false,
+      errors: ['rootDirectory: must be a safe absolute directory path without traversal segments']
+    }
+  }
+  return base
+}
+
+export function validateRouterConfig(
+  input: unknown,
+  options?: { enforcePhase2?: boolean; regexFlags?: string }
+): ValidationResult<RouterConfig> {
+  const enforcePhase2 = options?.enforcePhase2 ?? true
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['config: must be an object'] }
+  }
+  scanForbiddenFields(input, 'config', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+  if (!isNonNegativeSafeInt(input.revision)) {
+    errors.push('revision: must be a non-negative integer')
+  }
+  if (!isValidIsoTimestamp(input.updatedAt)) {
+    errors.push('updatedAt: must be a valid ISO 8601 timestamp')
+  }
+
+  const accountIds = new Set<string>()
+  const accountFolders = new Map<string, Set<string>>()
+  if (!Array.isArray(input.accounts)) {
+    errors.push('accounts: must be an array')
+  } else {
+    input.accounts.forEach((item, index) => {
+      const checked = validateAccountConfig(item)
+      if (!checked.ok) {
+        errors.push(...checked.errors.map((e) => `accounts[${index}].${e}`))
+        return
+      }
+      if (!isSafeStorageKeySegment(checked.value.id)) {
+        errors.push(`accounts[${index}].id: contains unsafe storage key characters`)
+      }
+      if (accountIds.has(checked.value.id)) {
+        errors.push(`accounts[${index}].id: duplicate account id "${checked.value.id}"`)
+      } else {
+        accountIds.add(checked.value.id)
+      }
+      const folderSet = new Set<string>()
+      for (const folder of checked.value.folders) {
+        if (!isSafeStorageKeySegment(folder.id)) {
+          errors.push(
+            `accounts[${index}].folders[${folder.id}]: folder id contains unsafe storage key characters`
+          )
+        }
+        folderSet.add(folder.id)
+      }
+      accountFolders.set(checked.value.id, folderSet)
+    })
+  }
+
+  const profileIds = new Set<string>()
+  if (!Array.isArray(input.archiveProfiles)) {
+    errors.push('archiveProfiles: must be an array')
+  } else {
+    input.archiveProfiles.forEach((item, index) => {
+      const checked = enforcePhase2
+        ? validateArchiveProfileAbsolute(item)
+        : validateArchiveProfile(item)
+      if (!checked.ok) {
+        errors.push(...checked.errors.map((e) => `archiveProfiles[${index}].${e}`))
+        return
+      }
+      if (profileIds.has(checked.value.id)) {
+        errors.push(`archiveProfiles[${index}].id: duplicate archive profile id "${checked.value.id}"`)
+      } else {
+        profileIds.add(checked.value.id)
+      }
+    })
+  }
+
+  const ruleIds = new Set<string>()
+  if (!Array.isArray(input.rules)) {
+    errors.push('rules: must be an array')
+  } else {
+    input.rules.forEach((item, index) => {
+      const checked = enforcePhase2
+        ? validatePhase2RoutingRule(item, { regexFlags: options?.regexFlags })
+        : validateRoutingRule(item)
+      if (!checked.ok) {
+        errors.push(...checked.errors.map((e) => `rules[${index}].${e}`))
+        return
+      }
+      const rule = checked.value
+      if (ruleIds.has(rule.id)) {
+        errors.push(`rules[${index}].id: duplicate rule id "${rule.id}"`)
+      } else {
+        ruleIds.add(rule.id)
+      }
+      const knownFolders = accountFolders.get(rule.accountId)
+      if (!knownFolders) {
+        errors.push(`rules[${index}].accountId: references unknown account "${rule.accountId}"`)
+      } else {
+        for (const folderId of rule.folderIds) {
+          if (!knownFolders.has(folderId)) {
+            errors.push(
+              `rules[${index}].folderIds: references unknown folder "${folderId}" on account "${rule.accountId}"`
+            )
+          }
+        }
+      }
+      if (!profileIds.has(rule.archiveProfileId)) {
+        errors.push(
+          `rules[${index}].archiveProfileId: references unknown archive profile "${rule.archiveProfileId}"`
+        )
+      }
+    })
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as RouterConfig }
+}
+
+export function validateProcessedShard(input: unknown): ValidationResult<ProcessedShard> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['processedShard: must be an object'] }
+  }
+  scanForbiddenFields(input, 'processedShard', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+  if (!isNonEmptyString(input.accountId) || !isSafeStorageKeySegment(input.accountId)) {
+    errors.push('accountId: invalid account id')
+  }
+  if (!isNonEmptyString(input.folderId) || !isSafeStorageKeySegment(input.folderId)) {
+    errors.push('folderId: invalid folder id')
+  }
+  if (!isNonNegativeSafeInt(input.uidValidity)) {
+    errors.push('uidValidity: must be a non-negative integer')
+  }
+  if (!isPositiveSafeInt(input.rangeStart)) {
+    errors.push('rangeStart: must be a positive integer')
+  }
+  if (
+    !isPositiveSafeInt(input.rangeEnd) ||
+    (isPositiveSafeInt(input.rangeStart) && input.rangeEnd < input.rangeStart)
+  ) {
+    errors.push('rangeEnd: must be an integer >= rangeStart')
+  }
+  if (!isValidIsoTimestamp(input.updatedAt)) {
+    errors.push('updatedAt: must be a valid ISO 8601 timestamp')
+  }
+  if (!isRecord(input.entries)) {
+    errors.push('entries: must be an object map')
+  } else {
+    for (const [uidKey, entry] of Object.entries(input.entries)) {
+      if (!/^[1-9]\d*$/.test(uidKey)) {
+        errors.push(`entries.${uidKey}: key must be a positive UID string`)
+        continue
+      }
+      if (!isRecord(entry)) {
+        errors.push(`entries.${uidKey}: must be an object`)
+        continue
+      }
+      if (!isNonEmptyString(entry.key)) errors.push(`entries.${uidKey}.key: required`)
+      if (!isNonEmptyString(entry.archiveId)) errors.push(`entries.${uidKey}.archiveId: required`)
+      if (!isNonEmptyString(entry.archiveDir)) errors.push(`entries.${uidKey}.archiveDir: required`)
+      if (!isNonEmptyString(entry.metaPath)) errors.push(`entries.${uidKey}.metaPath: required`)
+      if (!isNonEmptyString(entry.ruleId)) errors.push(`entries.${uidKey}.ruleId: required`)
+      if (!isNonEmptyString(entry.recordId)) errors.push(`entries.${uidKey}.recordId: required`)
+      if (!isExactStringIn(entry.status, VALID_DISPATCH_STATUSES)) {
+        errors.push(`entries.${uidKey}.status: invalid dispatch status`)
+      }
+      if (typeof entry.truncated !== 'boolean') {
+        errors.push(`entries.${uidKey}.truncated: must be boolean`)
+      }
+      if (!isExactStringIn(entry.markAsReadStatus, VALID_MARK_AS_READ_STATUSES)) {
+        errors.push(`entries.${uidKey}.markAsReadStatus: invalid markAsReadStatus`)
+      }
+      if (!isValidIsoTimestamp(entry.updatedAt)) {
+        errors.push(`entries.${uidKey}.updatedAt: invalid ISO timestamp`)
+      }
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as ProcessedShard }
+}
+
+export function validateProcessedShardIndex(input: unknown): ValidationResult<ProcessedShardIndex> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['processedShardIndex: must be an object'] }
+  }
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+  if (!isNonEmptyString(input.accountId) || !isSafeStorageKeySegment(input.accountId)) {
+    errors.push('accountId: invalid account id')
+  }
+  if (!isNonEmptyString(input.folderId) || !isSafeStorageKeySegment(input.folderId)) {
+    errors.push('folderId: invalid folder id')
+  }
+  if (!isNonNegativeSafeInt(input.uidValidity)) {
+    errors.push('uidValidity: must be a non-negative integer')
+  }
+  if (!isValidIsoTimestamp(input.updatedAt)) {
+    errors.push('updatedAt: must be a valid ISO 8601 timestamp')
+  }
+  if (!Array.isArray(input.ranges)) {
+    errors.push('ranges: must be an array')
+  } else {
+    input.ranges.forEach((item, index) => {
+      if (!isRecord(item)) {
+        errors.push(`ranges[${index}]: must be an object`)
+        return
+      }
+      if (!isPositiveSafeInt(item.start)) errors.push(`ranges[${index}].start: invalid`)
+      if (
+        !isPositiveSafeInt(item.end) ||
+        (isPositiveSafeInt(item.start) && item.end < item.start)
+      ) {
+        errors.push(`ranges[${index}].end: invalid`)
+      }
+      if (!isNonEmptyString(item.key)) errors.push(`ranges[${index}].key: required`)
+    })
+  }
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as ProcessedShardIndex }
+}
+
+export function validateDispatchIndexPage(input: unknown): ValidationResult<DispatchIndexPage> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['dispatchIndexPage: must be an object'] }
+  }
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+  if (!isNonNegativeSafeInt(input.page)) errors.push('page: must be non-negative integer')
+  if (!isValidIsoTimestamp(input.updatedAt)) errors.push('updatedAt: invalid ISO timestamp')
+  if (!Array.isArray(input.entries)) {
+    errors.push('entries: must be an array')
+  } else {
+    input.entries.forEach((entry, index) => {
+      if (!isRecord(entry)) {
+        errors.push(`entries[${index}]: must be an object`)
+        return
+      }
+      if (!isNonEmptyString(entry.id)) errors.push(`entries[${index}].id: required`)
+      if (!isNonEmptyString(entry.archiveId)) errors.push(`entries[${index}].archiveId: required`)
+      if (entry.accountId !== null && !isNonEmptyString(entry.accountId)) {
+        errors.push(`entries[${index}].accountId: must be non-empty string or null`)
+      }
+      if (!isNonEmptyString(entry.ruleId)) errors.push(`entries[${index}].ruleId: required`)
+      if (!isExactStringIn(entry.status, VALID_DISPATCH_STATUSES)) {
+        errors.push(`entries[${index}].status: invalid`)
+      }
+      if (typeof entry.truncated !== 'boolean') {
+        errors.push(`entries[${index}].truncated: must be boolean`)
+      }
+      if (!isValidIsoTimestamp(entry.createdAt)) errors.push(`entries[${index}].createdAt: invalid`)
+      if (!isValidIsoTimestamp(entry.updatedAt)) errors.push(`entries[${index}].updatedAt: invalid`)
+    })
+  }
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as DispatchIndexPage }
+}
+
+/** Explicit whitelist projection for single-account edit forms; never spreads AccountConfig or leaks secrets/secretRef. */
+export function toAccountEditDto(
+  account: AccountConfig,
+  flags: { hasPassword: boolean; hasProxyAuth: boolean }
+): AccountEditDto {
+  const dto: AccountEditDto = {
+    id: account.id,
+    label: account.label,
+    enabled: account.enabled,
+    preset: account.preset,
+    host: account.host,
+    port: account.port,
+    tlsMode: account.tlsMode,
+    username: account.username,
+    sendImapId: account.sendImapId,
+    syncMode: account.syncMode,
+    pollIntervalMinutes: account.pollIntervalMinutes,
+    folders: account.folders.map((folder) => ({
+      id: folder.id,
+      name: folder.name,
+      enabled: folder.enabled
+    })),
+    hasPassword: Boolean(flags.hasPassword),
+    hasProxyAuth: Boolean(flags.hasProxyAuth)
+  }
+  if (account.proxy) {
+    dto.proxy = {
+      protocol: account.proxy.protocol,
+      host: account.proxy.host,
+      port: account.proxy.port
+    }
+  }
+  return dto
+}
+
+/** Determine whether an account edit changes connection identity and must supply fresh credentials. */
+export function requiresReauthorization(
+  previous: Pick<AccountConfig, 'host' | 'port' | 'username' | 'tlsMode' | 'preset'>,
+  next: Pick<AccountConfig, 'host' | 'port' | 'username' | 'tlsMode' | 'preset'>
+): boolean {
+  return (
+    previous.host.trim().toLowerCase() !== next.host.trim().toLowerCase() ||
+    previous.port !== next.port ||
+    previous.username !== next.username ||
+    previous.tlsMode !== next.tlsMode ||
+    previous.preset !== next.preset
+  )
+}
+
+/** Determine whether a proxy change alters the proxy target and requires reconfirming proxy credentials. */
+export function requiresProxyReauthorization(
+  previous: Pick<ProxyConfig, 'protocol' | 'host' | 'port'> | undefined,
+  next: Pick<ProxyConfig, 'protocol' | 'host' | 'port'> | undefined
+): boolean {
+  if (!next) return false
+  if (!previous) return true
+  return (
+    previous.protocol !== next.protocol ||
+    previous.host.trim().toLowerCase() !== next.host.trim().toLowerCase() ||
+    previous.port !== next.port
+  )
 }
 
 function validateAttachmentItem(
@@ -905,4 +1373,11 @@ export function isSupportedStorageVersion(version: number): boolean {
   return version === STORAGE_SCHEMA_VERSION
 }
 
-export type { MailMetaAttachment, MailMetaInlinePart, MailMetaLink, MatchCondition, DispatchTarget }
+export type {
+  MailMetaAttachment,
+  MailMetaInlinePart,
+  MailMetaLink,
+  MatchCondition,
+  DispatchTarget,
+  Phase2DispatchTarget
+}

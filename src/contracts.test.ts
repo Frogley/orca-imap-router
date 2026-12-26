@@ -3,14 +3,20 @@ import { test } from 'node:test'
 import {
   detectStorageSchemaVersion,
   hasEmptyConditions,
+  isPhase2DispatchTarget,
   isSafeRelativePath,
   isSupportedStorageVersion,
+  requiresProxyReauthorization,
+  requiresReauthorization,
   serializeMailMetaV1,
+  toAccountEditDto,
   validateAccountConfig,
   validateArchiveProfile,
   validateCursorState,
   validateDispatchRecord,
   validateMailMetaV1,
+  validatePhase2RoutingRule,
+  validateRouterConfig,
   validateRoutingRule,
   validateSubdirectoryTemplate
 } from './contracts.ts'
@@ -332,6 +338,84 @@ test('validates safe relative paths across POSIX and Windows edge cases', () => 
   assert.equal(isSafeRelativePath('C:file.pdf'), false)
   assert.equal(isSafeRelativePath('./file.pdf'), false)
   assert.equal(isSafeRelativePath('attachments/bad\x00name'), false)
+})
+
+test('validates Phase 2 routing rules, RouterConfig cross-references, AccountEditDto whitelist, and reauth rules', () => {
+  const account = baseAccount()
+  const profile = { ...baseProfile(), rootDirectory: '/archive-root' }
+  const validRule = baseRule()
+
+  assert.equal(isPhase2DispatchTarget(validRule.target), true)
+  assert.equal(validatePhase2RoutingRule(validRule).ok, true)
+  assert.equal(
+    validatePhase2RoutingRule({
+      ...validRule,
+      conditions: [{ field: 'subject', operator: 'regex', value: '(a+)+' }]
+    }).ok,
+    false
+  )
+  assert.equal(
+    validatePhase2RoutingRule({
+      ...validRule,
+      target: { id: 't-auto', kind: 'automation', automationId: 'auto-1' }
+    }).ok,
+    false
+  )
+
+  const configOk = validateRouterConfig({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    revision: 1,
+    accounts: [account],
+    archiveProfiles: [profile],
+    rules: [validRule],
+    updatedAt: '2026-12-26T00:00:00Z'
+  })
+  assert.equal(configOk.ok, true)
+
+  const configBrokenRef = validateRouterConfig({
+    schemaVersion: STORAGE_SCHEMA_VERSION,
+    revision: 1,
+    accounts: [account],
+    archiveProfiles: [profile],
+    rules: [{ ...validRule, folderIds: ['missing-folder'] }],
+    updatedAt: '2026-12-26T00:00:00Z'
+  })
+  assert.equal(configBrokenRef.ok, false)
+
+  const dto = toAccountEditDto(
+    { ...account, proxy: { protocol: 'http', host: 'proxy.example.invalid', port: 8080, secretRef: 'proxy.sec' } },
+    { hasPassword: true, hasProxyAuth: true }
+  )
+  assert.equal('secretRef' in dto, false)
+  assert.equal(dto.proxy && 'secretRef' in dto.proxy, false)
+  assert.equal(dto.hasPassword, true)
+  assert.equal(dto.hasProxyAuth, true)
+
+  const renamedAccount: AccountConfig = { ...account, label: 'New Label' }
+  assert.equal(requiresReauthorization(account, renamedAccount), false)
+  assert.equal(requiresReauthorization(account, { ...account, host: 'other.example.invalid' }), true)
+  assert.equal(requiresReauthorization(account, { ...account, port: 143 }), true)
+  assert.equal(requiresReauthorization(account, { ...account, username: 'other@example.invalid' }), true)
+  assert.equal(requiresReauthorization(account, { ...account, username: `${account.username} ` }), true)
+  assert.equal(requiresReauthorization(account, { ...account, tlsMode: 'starttls' }), true)
+  assert.equal(
+    validateRouterConfig({
+      schemaVersion: STORAGE_SCHEMA_VERSION,
+      revision: 1,
+      accounts: [{ ...account, id: 'a.b' }],
+      archiveProfiles: [profile],
+      rules: [],
+      updatedAt: '2026-12-26T00:00:00Z'
+    }).ok,
+    false
+  )
+  assert.equal(
+    requiresProxyReauthorization(
+      { protocol: 'http', host: 'p1.example.invalid', port: 8080 },
+      { protocol: 'http', host: 'p2.example.invalid', port: 8080 }
+    ),
+    true
+  )
 })
 
 test('validates CursorState and DispatchRecord including re-dispatch fields and markAsReadStatus', () => {
