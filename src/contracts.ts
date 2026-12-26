@@ -1,0 +1,754 @@
+import {
+  ARCHIVE_SCHEMA_VERSION,
+  MAX_POLL_INTERVAL_MINUTES,
+  MIN_POLL_INTERVAL_MINUTES,
+  STORAGE_SCHEMA_VERSION,
+  type AccountConfig,
+  type ArchiveProfile,
+  type CursorState,
+  type DispatchRecord,
+  type DispatchTarget,
+  type FolderConfig,
+  type MailMetaAttachment,
+  type MailMetaInlinePart,
+  type MailMetaLink,
+  type MailMetaV1,
+  type MatchCondition,
+  type ProxyConfig,
+  type RoutingRule
+} from './types.ts'
+
+export type ValidationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; errors: string[] }
+
+const VALID_PROVIDER_PRESETS = new Set([
+  '163',
+  '126',
+  'qq',
+  'exmail',
+  'qiye163',
+  'qiyealiyun',
+  'aliyun',
+  'feishu',
+  'gmail',
+  'outlook',
+  'icloud',
+  'fastmail',
+  'zoho',
+  'yahoo',
+  'custom'
+])
+const VALID_TLS_MODES = new Set(['tls', 'starttls'])
+const VALID_SYNC_MODES = new Set(['auto', 'poll', 'manual'])
+const VALID_PROXY_PROTOCOLS = new Set(['http', 'https', 'socks5'])
+const VALID_BOT_CHAT_MODES = new Set(['new', 'home', 'existing'])
+const VALID_DISPATCH_STATUSES = new Set([
+  'pending',
+  'sending',
+  'accepted',
+  'failed',
+  'uncertain',
+  'skipped'
+])
+const VALID_MARK_AS_READ_STATUSES = new Set(['not_requested', 'marked', 'failed', 'skipped'])
+const VALID_TARGET_KINDS = new Set(['local', 'bot', 'session', 'automation', 'webhook'])
+
+const ALLOWED_TEMPLATE_TOKENS = new Set([
+  'YYYY',
+  'MM',
+  'DD',
+  'YYYY-MM',
+  'YYYYMMDD_HHMMSS',
+  'subject',
+  'shortId',
+  'archiveId',
+  'year',
+  'month',
+  'date'
+])
+
+const FORBIDDEN_SECRET_FIELDS = new Set([
+  'password',
+  'authcode',
+  'authorizationcode',
+  'secret',
+  'secretvalue',
+  'accesstoken',
+  'refreshtoken',
+  'apikey',
+  'privatekey',
+  'proxypassword',
+  'signingsecret',
+  'webhooksecret',
+  'passphrase'
+])
+
+const FORBIDDEN_REMOVED_FIELDS = new Set([
+  'extractzip',
+  'extractedfiles',
+  'downloadlinks',
+  'downloadexternallinks',
+  'fallthrough'
+])
+
+const SHA256_RE = /^[0-9a-f]{64}$/
+const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function isSafePort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    ISO_DATE_TIME_RE.test(value) &&
+    Number.isFinite(Date.parse(value))
+  )
+}
+
+function scanForbiddenFields(
+  value: unknown,
+  pathPrefix: string,
+  errors: string[],
+  seen = new Set<unknown>()
+): void {
+  if (typeof value !== 'object' || value === null) return
+  if (seen.has(value)) {
+    errors.push(`${pathPrefix}: circular reference is not allowed`)
+    return
+  }
+  seen.add(value)
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => scanForbiddenFields(item, `${pathPrefix}[${index}]`, errors, seen))
+    return
+  }
+  for (const [key, nested] of Object.entries(value)) {
+    const lower = key.toLowerCase()
+    const fieldPath = pathPrefix ? `${pathPrefix}.${key}` : key
+    if (FORBIDDEN_SECRET_FIELDS.has(lower)) {
+      errors.push(`${fieldPath}: plaintext secret field is forbidden`)
+    }
+    if (FORBIDDEN_REMOVED_FIELDS.has(lower)) {
+      errors.push(`${fieldPath}: unsupported or removed field is forbidden`)
+    }
+    scanForbiddenFields(nested, fieldPath, errors, seen)
+  }
+}
+
+function validateSchemaVersion(
+  input: Record<string, unknown>,
+  expected: number,
+  errors: string[]
+): boolean {
+  const version = input.schemaVersion
+  if (typeof version !== 'number' || !Number.isInteger(version)) {
+    errors.push('schemaVersion: must be an integer')
+    return false
+  }
+  if (version > expected) {
+    errors.push(`schemaVersion: unsupported newer schema version ${version} (max ${expected})`)
+    return false
+  }
+  if (version !== expected) {
+    errors.push(`schemaVersion: expected ${expected}, got ${version}`)
+    return false
+  }
+  return true
+}
+
+export function isSafeRelativePath(value: string): boolean {
+  if (!value || value.trim() !== value) return false
+  if (CONTROL_CHAR_RE.test(value)) return false
+  if (value.startsWith('/') || value.startsWith('\\')) return false
+  if (value.includes('\\')) return false
+  if (WINDOWS_DRIVE_RE.test(value)) return false
+  const segments = value.split('/')
+  if (segments.length === 0) return false
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') return false
+  }
+  return true
+}
+
+export function validateSubdirectoryTemplate(template: string): string[] {
+  const errors: string[] = []
+  if (!isNonEmptyString(template)) {
+    errors.push('subdirectoryTemplate: must be a non-empty string')
+    return errors
+  }
+  if (!isSafeRelativePath(template)) {
+    errors.push('subdirectoryTemplate: must be a safe relative path without ".." or absolute prefix')
+  }
+  const tokenRe = /\{([^}]*)\}/g
+  let match: RegExpExecArray | null
+  while ((match = tokenRe.exec(template)) !== null) {
+    if (!ALLOWED_TEMPLATE_TOKENS.has(match[1])) {
+      errors.push(`subdirectoryTemplate: unsupported placeholder "{${match[1]}}"`)
+    }
+  }
+  const stripped = template.replace(/\{[^}]*\}/g, '')
+  if (stripped.includes('{') || stripped.includes('}')) {
+    errors.push('subdirectoryTemplate: unbalanced braces')
+  }
+  return errors
+}
+
+/**
+ * Returns true when a routing rule has no sender filters and no match conditions.
+ * The UI must confirm explicitly before saving such a catch-all rule for any folder.
+ */
+export function hasEmptyConditions(
+  rule: Pick<RoutingRule, 'allowedSenders' | 'blockedSenders' | 'conditions'>
+): boolean {
+  const hasAllowed = rule.allowedSenders.some((entry) => entry.trim().length > 0)
+  const hasBlocked = rule.blockedSenders.some((entry) => entry.trim().length > 0)
+  return !hasAllowed && !hasBlocked && rule.conditions.length === 0
+}
+
+function validateProxyConfig(value: unknown, errors: string[]): ProxyConfig | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) {
+    errors.push('proxy: must be an object')
+    return undefined
+  }
+  if (!VALID_PROXY_PROTOCOLS.has(String(value.protocol))) {
+    errors.push('proxy.protocol: must be http, https, or socks5')
+  }
+  if (!isNonEmptyString(value.host) || CONTROL_CHAR_RE.test(value.host) || /\s/.test(value.host)) {
+    errors.push('proxy.host: must be a valid non-empty host')
+  }
+  if (!isSafePort(value.port)) {
+    errors.push('proxy.port: must be an integer between 1 and 65535')
+  }
+  if (value.secretRef !== undefined && !isNonEmptyString(value.secretRef)) {
+    errors.push('proxy.secretRef: must be a non-empty secret reference')
+  }
+  return value as unknown as ProxyConfig
+}
+
+function validateFolders(value: unknown, errors: string[]): FolderConfig[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    errors.push('folders: must contain at least one folder')
+    return []
+  }
+  const ids = new Set<string>()
+  value.forEach((item, index) => {
+    const prefix = `folders[${index}]`
+    if (!isRecord(item)) {
+      errors.push(`${prefix}: must be an object`)
+      return
+    }
+    if (!isNonEmptyString(item.id)) {
+      errors.push(`${prefix}.id: must be a non-empty string`)
+    } else if (ids.has(item.id)) {
+      errors.push(`${prefix}.id: duplicate folder id "${item.id}"`)
+    } else {
+      ids.add(item.id)
+    }
+    if (!isNonEmptyString(item.name) || CONTROL_CHAR_RE.test(item.name)) {
+      errors.push(`${prefix}.name: must be a valid non-empty folder name`)
+    }
+    if (typeof item.enabled !== 'boolean') {
+      errors.push(`${prefix}.enabled: must be a boolean`)
+    }
+  })
+  return value as FolderConfig[]
+}
+
+export function validateAccountConfig(input: unknown): ValidationResult<AccountConfig> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['account: must be an object'] }
+  }
+  scanForbiddenFields(input, 'account', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.id)) errors.push('id: must be a non-empty string')
+  if (!isNonEmptyString(input.label)) errors.push('label: must be a non-empty string')
+  if (typeof input.enabled !== 'boolean') errors.push('enabled: must be a boolean')
+  if (!VALID_PROVIDER_PRESETS.has(String(input.preset))) {
+    errors.push('preset: unsupported provider preset')
+  }
+  if (!isNonEmptyString(input.host) || CONTROL_CHAR_RE.test(input.host) || /\s/.test(input.host)) {
+    errors.push('host: must be a valid non-empty host')
+  }
+  if (!isSafePort(input.port)) errors.push('port: must be an integer between 1 and 65535')
+  if (!VALID_TLS_MODES.has(String(input.tlsMode))) {
+    errors.push('tlsMode: must be tls or starttls')
+  }
+  if (!isNonEmptyString(input.username) || CONTROL_CHAR_RE.test(input.username)) {
+    errors.push('username: must be a non-empty string')
+  }
+  if (!isNonEmptyString(input.secretRef) || CONTROL_CHAR_RE.test(input.secretRef)) {
+    errors.push('secretRef: must be a non-empty secret reference')
+  }
+  if (typeof input.sendImapId !== 'boolean') errors.push('sendImapId: must be a boolean')
+  if (!VALID_SYNC_MODES.has(String(input.syncMode))) {
+    errors.push('syncMode: must be auto, poll, or manual')
+  }
+  if (
+    typeof input.pollIntervalMinutes !== 'number' ||
+    !Number.isInteger(input.pollIntervalMinutes) ||
+    input.pollIntervalMinutes < MIN_POLL_INTERVAL_MINUTES ||
+    input.pollIntervalMinutes > MAX_POLL_INTERVAL_MINUTES
+  ) {
+    errors.push(
+      `pollIntervalMinutes: must be an integer between ${MIN_POLL_INTERVAL_MINUTES} and ${MAX_POLL_INTERVAL_MINUTES}`
+    )
+  }
+
+  validateFolders(input.folders, errors)
+  validateProxyConfig(input.proxy, errors)
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as AccountConfig }
+}
+
+function validateCondition(value: unknown, prefix: string, errors: string[]): void {
+  if (!isRecord(value)) {
+    errors.push(`${prefix}: must be an object`)
+    return
+  }
+  const field = value.field
+  if (field === 'subject' || field === 'body' || field === 'attachmentName') {
+    if (value.operator !== 'contains' && value.operator !== 'regex') {
+      errors.push(`${prefix}.operator: must be contains or regex`)
+    }
+    if (!isNonEmptyString(value.value)) {
+      errors.push(`${prefix}.value: must be a non-empty string`)
+    } else if (value.operator === 'regex') {
+      if (value.value.length > 256) {
+        errors.push(`${prefix}.value: regex length must not exceed 256 characters`)
+      }
+      try {
+        new RegExp(value.value)
+      } catch {
+        errors.push(`${prefix}.value: invalid regular expression`)
+      }
+    }
+    return
+  }
+  if (field === 'attachmentExtension') {
+    if (value.operator !== 'in') {
+      errors.push(`${prefix}.operator: must be in`)
+    }
+    if (!isStringArray(value.values) || value.values.length === 0 || value.values.some((v) => !v.trim())) {
+      errors.push(`${prefix}.values: must be a non-empty array of extensions`)
+    }
+    return
+  }
+  if (field === 'hasAttachment') {
+    if (value.operator !== 'equals') {
+      errors.push(`${prefix}.operator: must be equals`)
+    }
+    if (typeof value.value !== 'boolean') {
+      errors.push(`${prefix}.value: must be a boolean`)
+    }
+    return
+  }
+  errors.push(`${prefix}.field: unsupported condition field`)
+}
+
+function validateDispatchTarget(value: unknown, errors: string[]): void {
+  if (!isRecord(value)) {
+    errors.push('target: must be an object')
+    return
+  }
+  if (!isNonEmptyString(value.id)) {
+    errors.push('target.id: must be a non-empty string')
+  }
+  const kind = value.kind
+  if (kind === 'local') {
+    if (typeof value.notify !== 'boolean') errors.push('target.notify: must be a boolean')
+    return
+  }
+  if (kind === 'bot') {
+    if (!isNonEmptyString(value.botName)) errors.push('target.botName: must be a non-empty string')
+    if (!VALID_BOT_CHAT_MODES.has(String(value.chatMode))) {
+      errors.push('target.chatMode: must be new, home, or existing')
+    }
+    if (value.chatMode === 'existing' && !isNonEmptyString(value.chatId)) {
+      errors.push('target.chatId: required when chatMode is existing')
+    } else if (value.chatMode !== 'existing' && value.chatId !== undefined) {
+      errors.push('target.chatId: only allowed when chatMode is existing')
+    }
+    if (typeof value.promptTemplate !== 'string') {
+      errors.push('target.promptTemplate: must be a string')
+    }
+    return
+  }
+  if (kind === 'session') {
+    if (!isNonEmptyString(value.sessionId)) {
+      errors.push('target.sessionId: must be a non-empty string')
+    }
+    if (typeof value.promptTemplate !== 'string') {
+      errors.push('target.promptTemplate: must be a string')
+    }
+    return
+  }
+  if (kind === 'automation') {
+    if (!isNonEmptyString(value.automationId)) {
+      errors.push('target.automationId: must be a non-empty string')
+    }
+    return
+  }
+  if (kind === 'webhook') {
+    if (!isNonEmptyString(value.endpointRef)) {
+      errors.push('target.endpointRef: must be a non-empty secret reference')
+    }
+    if (!isNonEmptyString(value.signingSecretRef)) {
+      errors.push('target.signingSecretRef: must be a non-empty secret reference')
+    }
+    return
+  }
+  errors.push('target.kind: unsupported dispatch target kind')
+}
+
+export function validateRoutingRule(input: unknown): ValidationResult<RoutingRule> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['rule: must be an object'] }
+  }
+  scanForbiddenFields(input, 'rule', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.id)) errors.push('id: must be a non-empty string')
+  if (!isNonEmptyString(input.name)) errors.push('name: must be a non-empty string')
+  if (typeof input.enabled !== 'boolean') errors.push('enabled: must be a boolean')
+  if (typeof input.priority !== 'number' || !Number.isInteger(input.priority)) {
+    errors.push('priority: must be an integer')
+  }
+  if (!isNonEmptyString(input.accountId)) errors.push('accountId: must be a non-empty string')
+  if (!isStringArray(input.folderIds) || input.folderIds.some((id) => !id.trim())) {
+    errors.push('folderIds: must be an array of non-empty folder ids')
+  }
+  if (!isStringArray(input.allowedSenders)) {
+    errors.push('allowedSenders: must be an array of strings')
+  }
+  if (!isStringArray(input.blockedSenders)) {
+    errors.push('blockedSenders: must be an array of strings')
+  }
+  if (input.matchMode !== 'all' && input.matchMode !== 'any') {
+    errors.push('matchMode: must be all or any')
+  }
+  if (!Array.isArray(input.conditions)) {
+    errors.push('conditions: must be an array')
+  } else {
+    input.conditions.forEach((condition, index) => {
+      validateCondition(condition, `conditions[${index}]`, errors)
+    })
+  }
+  if (!isNonEmptyString(input.archiveProfileId)) {
+    errors.push('archiveProfileId: must be a non-empty string')
+  }
+  if (typeof input.markAsRead !== 'boolean') {
+    errors.push('markAsRead: must be a boolean')
+  }
+  validateDispatchTarget(input.target, errors)
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as RoutingRule }
+}
+
+export function validateArchiveProfile(input: unknown): ValidationResult<ArchiveProfile> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['archiveProfile: must be an object'] }
+  }
+  scanForbiddenFields(input, 'archiveProfile', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.id)) errors.push('id: must be a non-empty string')
+  if (!isNonEmptyString(input.name)) errors.push('name: must be a non-empty string')
+  if (!isNonEmptyString(input.rootDirectory) || CONTROL_CHAR_RE.test(input.rootDirectory)) {
+    errors.push('rootDirectory: must be a non-empty directory path')
+  }
+  errors.push(...validateSubdirectoryTemplate(String(input.subdirectoryTemplate ?? '')))
+  if (typeof input.extractLinks !== 'boolean') errors.push('extractLinks: must be a boolean')
+  if (typeof input.saveInlineParts !== 'boolean') {
+    errors.push('saveInlineParts: must be a boolean')
+  }
+  if (!isPositiveSafeInt(input.maxMessageBytes)) {
+    errors.push('maxMessageBytes: must be a positive integer')
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as ArchiveProfile }
+}
+
+export function validateCursorState(input: unknown): ValidationResult<CursorState> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['cursor: must be an object'] }
+  }
+  scanForbiddenFields(input, 'cursor', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.accountId)) errors.push('accountId: must be a non-empty string')
+  if (!isNonEmptyString(input.folderId)) errors.push('folderId: must be a non-empty string')
+  if (!isNonNegativeSafeInt(input.uidValidity)) {
+    errors.push('uidValidity: must be a non-negative integer')
+  }
+  if (!isNonNegativeSafeInt(input.lastUid)) errors.push('lastUid: must be a non-negative integer')
+  if (typeof input.initialized !== 'boolean') errors.push('initialized: must be a boolean')
+  if (!isStringArray(input.processedKeys)) {
+    errors.push('processedKeys: must be an array of strings')
+  }
+  if (!isValidIsoTimestamp(input.updatedAt)) {
+    errors.push('updatedAt: must be a valid ISO 8601 timestamp')
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as CursorState }
+}
+
+export function validateDispatchRecord(input: unknown): ValidationResult<DispatchRecord> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['dispatchRecord: must be an object'] }
+  }
+  scanForbiddenFields(input, 'dispatchRecord', errors)
+  validateSchemaVersion(input, STORAGE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.id)) errors.push('id: must be a non-empty string')
+  if (!isNonEmptyString(input.archiveId)) errors.push('archiveId: must be a non-empty string')
+  if (!isNonEmptyString(input.archiveDir)) errors.push('archiveDir: must be a non-empty path')
+  if (!isNonEmptyString(input.metaPath)) errors.push('metaPath: must be a non-empty path')
+  if (!isNonEmptyString(input.ruleId)) errors.push('ruleId: must be a non-empty string')
+  if (!isNonEmptyString(input.targetId)) errors.push('targetId: must be a non-empty string')
+  if (!VALID_TARGET_KINDS.has(String(input.targetKind))) {
+    errors.push('targetKind: unsupported target kind')
+  }
+  if (!VALID_DISPATCH_STATUSES.has(String(input.status))) {
+    errors.push('status: unsupported dispatch status')
+  }
+  if (!VALID_MARK_AS_READ_STATUSES.has(String(input.markAsReadStatus))) {
+    errors.push('markAsReadStatus: unsupported markAsReadStatus')
+  }
+  if (input.markAsReadError !== null && typeof input.markAsReadError !== 'string') {
+    errors.push('markAsReadError: must be string or null')
+  }
+  if (input.error !== null && typeof input.error !== 'string') {
+    errors.push('error: must be string or null')
+  }
+  if (!isValidIsoTimestamp(input.createdAt)) {
+    errors.push('createdAt: must be a valid ISO 8601 timestamp')
+  }
+  if (!isValidIsoTimestamp(input.updatedAt)) {
+    errors.push('updatedAt: must be a valid ISO 8601 timestamp')
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as DispatchRecord }
+}
+
+function validateAttachmentItem(
+  item: unknown,
+  prefix: string,
+  requireContentIdField: boolean,
+  errors: string[]
+): void {
+  if (!isRecord(item)) {
+    errors.push(`${prefix}: must be an object`)
+    return
+  }
+  if (!isNonEmptyString(item.partId)) errors.push(`${prefix}.partId: must be a non-empty string`)
+  if (item.originalFilename !== null && typeof item.originalFilename !== 'string') {
+    errors.push(`${prefix}.originalFilename: must be string or null`)
+  }
+  if (typeof item.relativePath !== 'string' || !isSafeRelativePath(item.relativePath)) {
+    errors.push(`${prefix}.relativePath: must be a safe relative path`)
+  }
+  if (!isNonEmptyString(item.contentType)) {
+    errors.push(`${prefix}.contentType: must be a non-empty string`)
+  }
+  if (!isNonNegativeSafeInt(item.sizeBytes)) {
+    errors.push(`${prefix}.sizeBytes: must be a non-negative integer`)
+  }
+  if (typeof item.sha256 !== 'string' || !SHA256_RE.test(item.sha256)) {
+    errors.push(`${prefix}.sha256: must be a 64-char lowercase hex SHA-256`)
+  }
+  if (requireContentIdField && item.contentId !== null && typeof item.contentId !== 'string') {
+    errors.push(`${prefix}.contentId: must be string or null`)
+  }
+}
+
+function validateLinkItem(item: unknown, prefix: string, errors: string[]): void {
+  if (!isRecord(item)) {
+    errors.push(`${prefix}: must be an object`)
+    return
+  }
+  if (typeof item.url !== 'string') {
+    errors.push(`${prefix}.url: must be a valid http(s) URL`)
+  } else {
+    try {
+      const parsed = new URL(item.url)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        errors.push(`${prefix}.url: only http and https schemes are allowed`)
+      }
+    } catch {
+      errors.push(`${prefix}.url: must be a valid http(s) URL`)
+    }
+  }
+  if (item.source !== 'plain' && item.source !== 'html') {
+    errors.push(`${prefix}.source: must be plain or html`)
+  }
+  if (item.label !== undefined && typeof item.label !== 'string') {
+    errors.push(`${prefix}.label: must be a string when present`)
+  }
+}
+
+export function validateMailMetaV1(input: unknown): ValidationResult<MailMetaV1> {
+  const errors: string[] = []
+  if (!isRecord(input)) {
+    return { ok: false, errors: ['mailMeta: must be an object'] }
+  }
+  scanForbiddenFields(input, 'mailMeta', errors)
+  validateSchemaVersion(input, ARCHIVE_SCHEMA_VERSION, errors)
+
+  if (!isNonEmptyString(input.archiveId)) errors.push('archiveId: must be a non-empty string')
+  if (!isValidIsoTimestamp(input.archivedAt)) {
+    errors.push('archivedAt: must be a valid ISO 8601 timestamp')
+  }
+  if (typeof input.truncated !== 'boolean') {
+    errors.push('truncated: must be a boolean')
+  } else if (input.truncated) {
+    if (!isNonEmptyString(input.truncationReason)) {
+      errors.push('truncationReason: required non-empty string when truncated is true')
+    }
+  } else if (input.truncationReason !== undefined && input.truncationReason !== null && typeof input.truncationReason !== 'string') {
+    errors.push('truncationReason: must be string, null, or omitted')
+  }
+
+  if (!isRecord(input.source)) {
+    errors.push('source: must be an object')
+  } else {
+    if (!isNonEmptyString(input.source.accountId)) errors.push('source.accountId: required')
+    if (!isNonEmptyString(input.source.folderId)) errors.push('source.folderId: required')
+    if (!isNonEmptyString(input.source.folder)) errors.push('source.folder: required')
+    if (!isNonNegativeSafeInt(input.source.uidValidity)) {
+      errors.push('source.uidValidity: must be a non-negative integer')
+    }
+    if (!isPositiveSafeInt(input.source.uid)) {
+      errors.push('source.uid: must be a positive integer')
+    }
+  }
+
+  if (!isRecord(input.message)) {
+    errors.push('message: must be an object')
+  } else {
+    if (input.message.messageId !== null && typeof input.message.messageId !== 'string') {
+      errors.push('message.messageId: must be string or null')
+    }
+    if (typeof input.message.subject !== 'string') {
+      errors.push('message.subject: must be a string')
+    }
+    if (!isRecord(input.message.from)) {
+      errors.push('message.from: must be an object')
+    } else {
+      if (typeof input.message.from.name !== 'string') errors.push('message.from.name: must be a string')
+      if (typeof input.message.from.address !== 'string') {
+        errors.push('message.from.address: must be a string')
+      }
+    }
+    if (input.message.headerDate !== null && !isValidIsoTimestamp(input.message.headerDate)) {
+      errors.push('message.headerDate: must be ISO 8601 timestamp or null')
+    }
+    if (input.message.internalDate !== null && !isValidIsoTimestamp(input.message.internalDate)) {
+      errors.push('message.internalDate: must be ISO 8601 timestamp or null')
+    }
+  }
+
+  if (!isRecord(input.body)) {
+    errors.push('body: must be an object')
+  } else {
+    if (
+      input.body.plainTextPath !== null &&
+      (typeof input.body.plainTextPath !== 'string' || !isSafeRelativePath(input.body.plainTextPath))
+    ) {
+      errors.push('body.plainTextPath: must be a safe relative path or null')
+    }
+    if (
+      input.body.htmlPath !== null &&
+      (typeof input.body.htmlPath !== 'string' || !isSafeRelativePath(input.body.htmlPath))
+    ) {
+      errors.push('body.htmlPath: must be a safe relative path or null')
+    }
+  }
+
+  if (!Array.isArray(input.attachments)) {
+    errors.push('attachments: must be an array')
+  } else {
+    input.attachments.forEach((item, index) =>
+      validateAttachmentItem(item, `attachments[${index}]`, false, errors)
+    )
+  }
+
+  if (!Array.isArray(input.inlineParts)) {
+    errors.push('inlineParts: must be an array')
+  } else {
+    input.inlineParts.forEach((item, index) =>
+      validateAttachmentItem(item, `inlineParts[${index}]`, true, errors)
+    )
+  }
+
+  if (!Array.isArray(input.links)) {
+    errors.push('links: must be an array')
+  } else {
+    input.links.forEach((item, index) => validateLinkItem(item, `links[${index}]`, errors))
+  }
+
+  if (!isNonEmptyString(input.matchedRuleId)) {
+    errors.push('matchedRuleId: must be a non-empty string')
+  }
+  if (!isStringArray(input.warnings)) {
+    errors.push('warnings: must be an array of strings')
+  }
+
+  if (errors.length > 0) return { ok: false, errors }
+  return { ok: true, value: input as unknown as MailMetaV1 }
+}
+
+export function serializeMailMetaV1(meta: MailMetaV1): string {
+  const checked = validateMailMetaV1(meta)
+  if (!checked.ok) {
+    throw new Error(`Invalid MailMetaV1: ${checked.errors.join('; ')}`)
+  }
+  return JSON.stringify(checked.value, null, 2)
+}
+
+export function detectStorageSchemaVersion(input: unknown): number | null {
+  if (!isRecord(input) || typeof input.schemaVersion !== 'number' || !Number.isInteger(input.schemaVersion)) {
+    return null
+  }
+  return input.schemaVersion
+}
+
+export function isSupportedStorageVersion(version: number): boolean {
+  return version === STORAGE_SCHEMA_VERSION
+}
+
+export type { MailMetaAttachment, MailMetaInlinePart, MailMetaLink, MatchCondition, DispatchTarget }

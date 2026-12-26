@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Frogley/orca-imap-router/schemas/mail-meta.v1.schema.json",
+  "title": "MailMetaV1",
+  "description": "Domain-agnostic persisted metadata for a single archived email bundle (v1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "archiveId",
+    "archivedAt",
+    "truncated",
+    "source",
+    "message",
+    "body",
+    "attachments",
+    "inlineParts",
+    "links",
+    "matchedRuleId",
+    "warnings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "archiveId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "archivedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "truncationReason": {
+      "type": ["string", "null"]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accountId", "folderId", "folder", "uidValidity", "uid"],
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1 },
+        "folderId": { "type": "string", "minLength": 1 },
+        "folder": { "type": "string", "minLength": 1 },
+        "uidValidity": { "type": "integer", "minimum": 0 },
+        "uid": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["messageId", "subject", "from", "headerDate", "internalDate"],
+      "properties": {
+        "messageId": { "type": ["string", "null"] },
+        "subject": { "type": "string" },
+        "from": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "address"],
+          "properties": {
+            "name": { "type": "string" },
+            "address": { "type": "string" }
+          }
+        },
+        "headerDate": { "type": ["string", "null"], "format": "date-time" },
+        "internalDate": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plainTextPath", "htmlPath"],
+      "properties": {
+        "plainTextPath": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/relativePath" }
+          ]
+        },
+        "htmlPath": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/relativePath" }
+          ]
+        }
+      }
+    },
+    "attachments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/attachment" }
+    },
+    "inlineParts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/inlinePart" }
+    },
+    "links": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/link" }
+    },
+    "matchedRuleId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "truncated": { "const": true } },
+        "required": ["truncated"]
+      },
+      "then": {
+        "required": ["truncationReason"],
+        "properties": {
+          "truncationReason": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\)(?!^[A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "partId",
+        "originalFilename",
+        "relativePath",
+        "contentType",
+        "sizeBytes",
+        "sha256"
+      ],
+      "properties": {
+        "partId": { "type": "string", "minLength": 1 },
+        "originalFilename": { "type": ["string", "null"] },
+        "relativePath": { "$ref": "#/$defs/relativePath" },
+        "contentType": { "type": "string", "minLength": 1 },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "inlinePart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "partId",
+        "originalFilename",
+        "relativePath",
+        "contentType",
+        "sizeBytes",
+        "sha256",
+        "contentId"
+      ],
+      "properties": {
+        "partId": { "type": "string", "minLength": 1 },
+        "originalFilename": { "type": ["string", "null"] },
+        "relativePath": { "$ref": "#/$defs/relativePath" },
+        "contentType": { "type": "string", "minLength": 1 },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "contentId": { "type": ["string", "null"] }
+      }
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "source"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https?://.+"
+        },
+        "source": {
+          "enum": ["plain", "html"]
+        },
+        "label": { "type": "string" }
+      }
+    }
+  }
+}
