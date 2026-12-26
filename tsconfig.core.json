@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src/types.ts",
+    "src/contracts.ts",
+    "src/contracts.test.ts",
+    "src/diagnostics.ts",
+    "src/diagnostics.test.ts",
+    "src/mail/**/*.ts"
+  ]
+}

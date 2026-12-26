@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '24.x']
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Show runtime
+        run: node --version
+
+      - name: Public repository checks
+        run: |
+          node scripts/check-public.mjs
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-public.mjs --history "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              node scripts/check-public.mjs --history "${BEFORE}..${{ github.sha }}"
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              node scripts/check-public.mjs --history "HEAD~1..HEAD"
+            else
+              node scripts/check-public.mjs --history "HEAD"
+            fi
+          fi
+
+      - name: Run core tests
+        run: |
+          node --experimental-strip-types --test \
+            src/mail/*.test.ts \
+            src/contracts.test.ts \
+            src/diagnostics.test.ts
+
+      - name: Install isolated type-check tooling
+        run: |
+          npm install \
+            --prefix "$RUNNER_TEMP/imap-router-tooling" \
+            --ignore-scripts \
+            --no-audit \
+            --no-fund \
+            --no-package-lock \
+            typescript@5.9.3 \
+            @types/node@22.15.30
+
+      - name: Type-check core
+        run: |
+          "$RUNNER_TEMP/imap-router-tooling/node_modules/.bin/tsc" \
+            --project tsconfig.core.json \
+            --noEmit \
+            --typeRoots "$RUNNER_TEMP/imap-router-tooling/node_modules/@types"
