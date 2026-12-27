@@ -1,4 +1,6 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { ArchiveError } from './archive.ts'
+import { ImapError } from './mail/imap.ts'
 import { PLUGIN_VERSION, PROTOCOL_VERSION, STORAGE_SCHEMA_VERSION } from './types.ts'
 import type { DiagnosticImapClientLike } from './diagnostics.ts'
 import type { SyncImapClientLike } from './sync.ts'
@@ -669,4 +671,156 @@ test('bounds listBots/listBotChats to 200 KiB, aborts CLI on deactivate, support
   const chatsRes = await pendingChats
   assert.equal(abortedOnDeactivate, true)
   assert.deepEqual(chatsRes.chats, [])
+})
+
+test('logs sanitized error codes and maps accurate Chinese errorSummary on backfill and checkNow failures', async () => {
+  const cases: Array<{
+    name: string
+    throwErr: () => Error
+    expectedCode: string
+    expectedBackfillSummary: string
+    expectedCheckSummary: string
+  }> = [
+    {
+      name: 'connection_closed',
+      throwErr: () =>
+        new ImapError(
+          'connection_closed',
+          'host=imap.example.invalid user=alice@example.invalid pass=TOPSECRET'
+        ),
+      expectedCode: 'connection_closed',
+      expectedBackfillSummary: 'IMAP 连接已断开且重连后仍失败',
+      expectedCheckSummary: 'IMAP 连接已断开且重连后仍失败'
+    },
+    {
+      name: 'auth_failed',
+      throwErr: () =>
+        new ImapError(
+          'auth_failed',
+          'LOGIN rejected for bob@example.invalid with token=SECRETTOKEN'
+        ),
+      expectedCode: 'auth_failed',
+      expectedBackfillSummary: '邮箱认证失败，请检查授权码',
+      expectedCheckSummary: '邮箱认证失败，请检查授权码'
+    },
+    {
+      name: 'timeout',
+      throwErr: () =>
+        new ImapError('timeout', 'timed out talking to imap.secret.example.invalid'),
+      expectedCode: 'timeout',
+      expectedBackfillSummary: 'IMAP 连接或检索超时，可缩小日期范围重试',
+      expectedCheckSummary: 'IMAP 连接或检索超时，请稍后重试'
+    },
+    {
+      name: 'protocol_limit',
+      throwErr: () =>
+        new ImapError('protocol_limit', 'limit exceeded on /tmp-archive-limit/synthetic'),
+      expectedCode: 'protocol_limit',
+      expectedBackfillSummary: '服务端响应超出安全上限，请缩小日期范围',
+      expectedCheckSummary: '服务端响应超出安全上限，请稍后重试'
+    },
+    {
+      name: 'archive_io_failed',
+      throwErr: () =>
+        new ArchiveError('io_failed', 'EACCES writing /tmp-archive-io/synthetic'),
+      expectedCode: 'archive_io_failed',
+      expectedBackfillSummary: '本地归档目录不可写或路径无效',
+      expectedCheckSummary: '本地归档目录不可写或路径无效'
+    }
+  ]
+
+  let activeErrorFactory: () => Error = () => new Error('unused')
+  main.setWorkerRuntimeDepsForTesting({
+    throttleMs: 0,
+    createImapClient: () =>
+      makeFakeImapClient({
+        async examine() {
+          throw activeErrorFactory()
+        }
+      }),
+    clipboardWriter: async () => false
+  })
+
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  const acc = await worker.request('router.saveAccount', {
+    expectedRevision: 0,
+    account: {
+      id: 'acc_err',
+      label: 'Error Test Acc',
+      enabled: true,
+      preset: '163',
+      host: 'imap.secret.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'alice@example.invalid',
+      sendImapId: true,
+      syncMode: 'manual',
+      pollIntervalMinutes: 10,
+      folders: [{ id: 'inbox', name: 'INBOX', enabled: true }]
+    },
+    password: 'super-secret-password'
+  })
+  assert.equal(acc.status, 'saved')
+
+  for (const tc of cases) {
+    activeErrorFactory = tc.throwErr
+    const bf = await worker.request('router.backfill', {
+      accountId: 'acc_err',
+      folderId: 'inbox',
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-02'
+    })
+    const bfDone = await waitFor(async () => {
+      const job = await worker.request('router.getJob', { jobId: bf.jobId })
+      return job && job.status === 'failed' ? job : null
+    })
+    assert.equal(bfDone.errorSummary, tc.expectedBackfillSummary, `backfill ${tc.name}`)
+    assert.ok(
+      worker.logs.some(
+        (line) =>
+          line.includes(`backfill job failed jobId=${bf.jobId}`) &&
+          line.includes(`accountId=acc_err code=${tc.expectedCode}`)
+      ),
+      `expected sanitized backfill log for ${tc.name}`
+    )
+
+    const ck = await worker.request('router.checkNow', { accountId: 'acc_err' })
+    const ckDone = await waitFor(async () => {
+      const job = await worker.request('router.getJob', { jobId: ck.jobId })
+      return job && job.status === 'failed' ? job : null
+    })
+    assert.equal(ckDone.errorSummary, tc.expectedCheckSummary, `checkNow ${tc.name}`)
+    assert.ok(
+      worker.logs.some(
+        (line) =>
+          line.includes(`check_now job failed jobId=${ck.jobId}`) &&
+          line.includes(`accountId=acc_err code=${tc.expectedCode}`)
+      ),
+      `expected sanitized check_now log for ${tc.name}`
+    )
+  }
+
+  const allLogs = worker.logs.join('\n')
+  for (const forbidden of [
+    'imap.secret.example.invalid',
+    'imap.example.invalid',
+    'alice@example.invalid',
+    'bob@example.invalid',
+    'TOPSECRET',
+    'SECRETTOKEN',
+    'super-secret-password',
+    '/tmp-archive-limit/synthetic',
+    '/tmp-archive-io/synthetic'
+  ]) {
+    assert.equal(allLogs.includes(forbidden), false, `logs leaked "${forbidden}"`)
+  }
+
+  await worker.deactivate()
 })

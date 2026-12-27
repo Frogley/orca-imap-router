@@ -1793,14 +1793,29 @@ export class ImapClient {
 
   private async writeRaw(data: string | Buffer): Promise<void> {
     const sock = this.socket
-    if (!sock || sock.destroyed || !sock.writable) {
+    const isClosed =
+      !sock ||
+      sock.destroyed ||
+      !sock.writable ||
+      ('closed' in sock && Boolean(sock.closed)) ||
+      ('writableEnded' in sock && Boolean(sock.writableEnded))
+    if (isClosed) {
       throw this.closedError ?? new ImapError('connection_closed', 'IMAP socket is not writable')
     }
     await new Promise<void>((resolve, reject) => {
-      sock.write(data, (err) => {
-        if (err) reject(new ImapError('connection_closed', sanitizeImapError(err.message)))
-        else resolve()
-      })
+      try {
+        sock.write(data, (err) => {
+          if (err) reject(new ImapError('connection_closed', sanitizeImapError(err.message)))
+          else resolve()
+        })
+      } catch (err) {
+        reject(
+          new ImapError(
+            'connection_closed',
+            sanitizeImapError(err instanceof Error ? err.message : String(err))
+          )
+        )
+      }
     })
   }
 
@@ -1810,6 +1825,10 @@ export class ImapClient {
     }
     if (this.closedError) {
       return Promise.reject(this.closedError)
+    }
+    const sock = this.socket
+    if (!sock || sock.destroyed || ('closed' in sock && Boolean(sock.closed))) {
+      return Promise.reject(new ImapError('connection_closed', 'IMAP connection closed by peer'))
     }
     if (abortSignal?.aborted) {
       return Promise.reject(new ImapError('timeout', 'IMAP wait aborted'))

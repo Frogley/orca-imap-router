@@ -521,3 +521,285 @@ test('enqueueTask interrupts IDLE cleanly, runs serially with generic client, an
   assert.ok(events.indexOf('task:ok') < events.indexOf('idle:2'))
   assert.ok(events.lastIndexOf('examine:INBOX') < events.indexOf('idle:2'))
 })
+
+test('retries queued manual task immediately with zero backoff when idle polling socket disconnected', async () => {
+  const events: string[] = []
+  const backoffSleeps: number[] = []
+  let clientSeq = 0
+  let taskAttempts = 0
+  let wakePollSleep!: () => void
+  const enteredPolling = new Promise<void>((resolve) => {
+    wakePollSleep = resolve
+  })
+  let resolveSecondInitialSync!: () => void
+  const secondInitialSyncDone = new Promise<void>((resolve) => {
+    resolveSecondInitialSync = resolve
+  })
+
+  const manager = new ImapSessionManager<{ connId: number } & ImapSessionClientLike>(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: true,
+      syncMode: 'poll',
+      pollIntervalMinutes: 10,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () => {
+        clientSeq += 1
+        const connId = clientSeq
+        return {
+          connId,
+          supportsIdle: false,
+          async connect() {
+            events.push(`connect:${connId}`)
+          },
+          async login() {
+            events.push(`login:${connId}`)
+          },
+          async examine(folder) {
+            events.push(`examine:${connId}:${folder}`)
+            return { folder, exists: 0, uidValidity: 1, uidNext: 1 }
+          },
+          async idle() {
+            return 'aborted'
+          },
+          async close() {},
+          destroy() {
+            events.push(`destroy:${connId}`)
+          }
+        }
+      },
+      sleep: async (ms, signal) => {
+        // Polling sleep is long (10m); backoff sleep is <= 300s (first retry is ~5s).
+        if (ms >= 10 * 60 * 1000) {
+          events.push('poll-sleep-start')
+          wakePollSleep()
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve()
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          events.push('poll-sleep-end')
+          return
+        }
+        backoffSleeps.push(ms)
+      }
+    },
+    {
+      onSyncTick: async ({ client, reason }) => {
+        events.push(`sync:${client.connId}:${reason}`)
+        if (client.connId === 2 && reason === 'initial') {
+          resolveSecondInitialSync()
+        }
+      }
+    }
+  )
+
+  const loop = manager.start()
+  await enteredPolling
+
+  await manager.enqueueTask(async ({ client }) => {
+    taskAttempts += 1
+    events.push(`task-attempt:${taskAttempts}:conn:${client.connId}`)
+    if (client.connId === 1) {
+      throw new ImapError('connection_closed', 'IMAP connection closed by peer')
+    }
+  })
+
+  await secondInitialSyncDone
+  assert.equal(taskAttempts, 2)
+  assert.deepEqual(backoffSleeps, [])
+  assert.ok(events.indexOf('task-attempt:1:conn:1') < events.indexOf('destroy:1'))
+  assert.ok(events.indexOf('destroy:1') < events.indexOf('connect:2'))
+  // Retried manual task runs immediately on fresh connection before initial sync.
+  assert.ok(events.indexOf('sync:2:initial') >= 0)
+  assert.ok(events.indexOf('task-attempt:2:conn:2') < events.indexOf('sync:2:initial'))
+  assert.equal(manager.getSnapshot().attempt, 0)
+
+  await manager.stop(500)
+  await loop
+})
+
+test('rejects retried manual task without infinite loop when second attempt or reconnect fails', async () => {
+  // Case A: fresh reconnected session still throws connection_closed during task execution.
+  const backoffDelaysA: number[] = []
+  let taskAttemptsA = 0
+  let resolvePollingA!: () => void
+  const enteredPollingA = new Promise<void>((resolve) => {
+    resolvePollingA = resolve
+  })
+
+  const managerA = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'poll',
+      pollIntervalMinutes: 10,
+      folders: ['INBOX']
+    },
+    {
+      random: () => 0.5,
+      createClient: () => createFakeClient({ supportsIdle: false }),
+      sleep: async (ms, signal) => {
+        if (ms >= 10 * 60 * 1000) {
+          resolvePollingA()
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve()
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          return
+        }
+        backoffDelaysA.push(ms)
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve()
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      }
+    }
+  )
+
+  const loopA = managerA.start()
+  await enteredPollingA
+  await assert.rejects(
+    () =>
+      managerA.enqueueTask(async () => {
+        taskAttemptsA += 1
+        throw new ImapError('connection_closed', 'still closed')
+      }),
+    (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(taskAttemptsA, 2)
+  assert.deepEqual(backoffDelaysA, [5_000])
+  await managerA.stop(500)
+  await loopA
+
+  // Case B: immediate zero-backoff reconnect itself fails at connect().
+  const backoffDelaysB: number[] = []
+  let connectsB = 0
+  let resolvePollingB!: () => void
+  const enteredPollingB = new Promise<void>((resolve) => {
+    resolvePollingB = resolve
+  })
+
+  const managerB = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'poll',
+      pollIntervalMinutes: 10,
+      folders: ['INBOX']
+    },
+    {
+      random: () => 0.5,
+      createClient: () => {
+        connectsB += 1
+        const idx = connectsB
+        return createFakeClient({
+          supportsIdle: false,
+          async connect() {
+            if (idx >= 2) {
+              throw new ImapError('timeout', 'reconnect timed out')
+            }
+          }
+        })
+      },
+      sleep: async (ms, signal) => {
+        if (ms >= 10 * 60 * 1000) {
+          resolvePollingB()
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve()
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          return
+        }
+        backoffDelaysB.push(ms)
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve()
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      }
+    }
+  )
+
+  const loopB = managerB.start()
+  await enteredPollingB
+  await assert.rejects(
+    () =>
+      managerB.enqueueTask(async () => {
+        throw new ImapError('connection_closed', 'stale idle socket')
+      }),
+    (err: unknown) => err instanceof ImapError && err.code === 'timeout'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(connectsB, 2)
+  assert.deepEqual(backoffDelaysB, [5_000])
+  await managerB.stop(500)
+  await loopB
+})
+
+test('restore EXAMINE failure after manual task completes does not reject the resolved task', async () => {
+  let examineCount = 0
+  let taskCompleted = false
+  let resolvePolling!: () => void
+  const enteredPolling = new Promise<void>((resolve) => {
+    resolvePolling = resolve
+  })
+
+  const manager = new ImapSessionManager(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'poll',
+      pollIntervalMinutes: 10,
+      folders: ['INBOX']
+    },
+    {
+      createClient: () =>
+        createFakeClient({
+          supportsIdle: false,
+          async examine(folder) {
+            examineCount += 1
+            if (examineCount === 2) {
+              throw new ImapError('connection_closed', 'dropped while restoring examine')
+            }
+            return { folder, exists: 0, uidValidity: 1, uidNext: 1 }
+          }
+        }),
+      sleep: async (ms, signal) => {
+        if (ms >= 10 * 60 * 1000) {
+          resolvePolling()
+        }
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve()
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      }
+    }
+  )
+
+  const loop = manager.start()
+  await enteredPolling
+  await manager.enqueueTask(async () => {
+    taskCompleted = true
+  })
+  assert.equal(taskCompleted, true)
+  await manager.stop(500)
+  await loop
+})

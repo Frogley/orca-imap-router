@@ -287,6 +287,8 @@ let botListReqSeq = 0
 let chatListReqSeq = 0
 let diagReqSeq = 0
 let localSeq = 0
+const trackedJobIds = new Set<string>()
+const BACKFILL_ALL_RULES_VALUE = '__all__'
 
 function nextLocalId(prefix: string): string {
   localSeq += 1
@@ -489,6 +491,70 @@ function clearDiagnosticSecrets(): void {
 
 function mergeJob(next: JobSnapshotDto): void {
   set(jobsAtom, mergeJobsList(read(jobsAtom), [next]))
+}
+
+function notifyTrackedJobTerminal(job: JobSnapshotDto): boolean {
+  if (!isTerminalJobStatus(job.status)) return false
+  if (!trackedJobIds.delete(job.jobId)) return false
+  const kindLabel = job.kind === 'backfill' ? '区间补扫' : '立即检查'
+  if (job.status === 'completed') {
+    set(noticeAtom, {
+      tone: 'success',
+      title: `${kindLabel}已完成`,
+      message: job.summary
+    })
+  } else if (job.status === 'incomplete') {
+    set(noticeAtom, {
+      tone: 'warning',
+      title: `${kindLabel}未完全完成`,
+      message: job.errorSummary ? `${job.summary} ${job.errorSummary}` : job.summary
+    })
+  } else if (job.status === 'failed') {
+    set(noticeAtom, {
+      tone: 'danger',
+      title: `${kindLabel}失败`,
+      message: job.errorSummary ?? job.summary
+    })
+  } else {
+    set(noticeAtom, {
+      tone: 'neutral',
+      title: `${kindLabel}已取消`,
+      message: job.summary
+    })
+  }
+  return true
+}
+
+function syncBackfillDefaults(accounts: readonly AccountSummaryDto[]): void {
+  if (accounts.length === 0) return
+  const draft = read(backfillDraftAtom)
+  const matchedAccount =
+    accounts.find((a) => a.id === draft.accountId) ??
+    accounts.find((a) => a.enabled) ??
+    accounts[0]
+  const nextAccountId = matchedAccount.id
+  const nextFolderId = matchedAccount.folders.some((f) => f.id === draft.folderId)
+    ? draft.folderId
+    : (matchedAccount.folders.find((f) => f.enabled)?.id ?? matchedAccount.folders[0]?.id ?? '')
+  const rules = read(rulePageAtom)?.items
+  const nextTargetRuleId =
+    draft.targetRuleId &&
+    rules &&
+    !rules.some((r) => r.id === draft.targetRuleId && r.accountId === nextAccountId)
+      ? ''
+      : draft.targetRuleId
+  if (
+    nextAccountId !== draft.accountId ||
+    nextFolderId !== draft.folderId ||
+    nextTargetRuleId !== draft.targetRuleId
+  ) {
+    set(backfillDraftAtom, {
+      ...draft,
+      accountId: nextAccountId,
+      folderId: nextFolderId,
+      targetRuleId: nextTargetRuleId
+    })
+  }
 }
 
 function newAccountDraft(configRevision: number): AccountDraft {
@@ -714,12 +780,15 @@ async function refreshAccounts(append = false): Promise<void> {
     const page = await plugin.request('router.listAccounts', input)
     if (seq !== accountListReqSeq) return
     if (append && prev) {
+      const mergedItems = [...prev.items, ...page.items]
       set(accountPageAtom, {
         ...page,
-        items: [...prev.items, ...page.items]
+        items: mergedItems
       })
+      syncBackfillDefaults(mergedItems)
     } else {
       set(accountPageAtom, page)
+      syncBackfillDefaults(page.items)
     }
   } catch (err) {
     if (seq === accountListReqSeq) {
@@ -1052,6 +1121,11 @@ async function triggerCheckNow(accountId: string): Promise<void> {
   set(busyActionAtom, `check-${accountId}`)
   try {
     const res = await plugin.request('router.checkNow', { accountId })
+    trackedJobIds.add(res.jobId)
+    const existing = read(jobsAtom).find((job) => job.jobId === res.jobId)
+    if (existing && notifyTrackedJobTerminal(existing)) {
+      return
+    }
     set(noticeAtom, {
       tone: 'accent',
       title: '已提交立即检查',
@@ -1069,7 +1143,20 @@ async function triggerCheckNow(accountId: string): Promise<void> {
 }
 
 async function submitBackfill(): Promise<void> {
-  const draft = read(backfillDraftAtom)
+  const accounts = read(accountPageAtom)?.items ?? []
+  const rawDraft = read(backfillDraftAtom)
+  const fallbackAccount =
+    accounts.find((a) => a.id === rawDraft.accountId) ??
+    accounts.find((a) => a.enabled) ??
+    accounts[0] ??
+    null
+  const accountId = rawDraft.accountId || fallbackAccount?.id || ''
+  const folderId =
+    rawDraft.folderId ||
+    fallbackAccount?.folders.find((f) => f.enabled)?.id ||
+    fallbackAccount?.folders[0]?.id ||
+    ''
+  const draft = { ...rawDraft, accountId, folderId }
   if (!draft.accountId || !draft.folderId || !draft.dateSince.trim() || !draft.dateUntil.trim()) {
     set(noticeAtom, {
       tone: 'warning',
@@ -1078,6 +1165,10 @@ async function submitBackfill(): Promise<void> {
     })
     return
   }
+  const targetRuleId =
+    draft.targetRuleId.trim() && draft.targetRuleId !== BACKFILL_ALL_RULES_VALUE
+      ? draft.targetRuleId.trim()
+      : ''
   set(busyActionAtom, 'backfill')
   try {
     const res = await plugin.request('router.backfill', {
@@ -1085,8 +1176,13 @@ async function submitBackfill(): Promise<void> {
       folderId: draft.folderId,
       dateSince: draft.dateSince.trim(),
       dateUntil: draft.dateUntil.trim(),
-      ...(draft.targetRuleId.trim() ? { targetRuleId: draft.targetRuleId.trim() } : {})
+      ...(targetRuleId ? { targetRuleId } : {})
     })
+    trackedJobIds.add(res.jobId)
+    const existing = read(jobsAtom).find((job) => job.jobId === res.jobId)
+    if (existing && notifyTrackedJobTerminal(existing)) {
+      return
+    }
     set(noticeAtom, {
       tone: 'accent',
       title: '已提交区间补扫',
@@ -1612,6 +1708,7 @@ export function setup(ctx: PanelContext): void {
   botListReqSeq = 0
   chatListReqSeq = 0
   diagReqSeq = 0
+  trackedJobIds.clear()
 
   ctx.subscriptions.push(
     plugin.on('router.snapshotChanged', (next) => {
@@ -1623,6 +1720,7 @@ export function setup(ctx: PanelContext): void {
     }),
     plugin.on('router.jobChanged', (job) => {
       mergeJob(job)
+      notifyTrackedJobTerminal(job)
     }),
     plugin.on('router.recordsChanged', () => {
       if (read(selectedTabAtom) === 'records') {
@@ -1735,7 +1833,8 @@ function renderOverviewTab() {
                           set(backfillDraftAtom, {
                             ...read(backfillDraftAtom),
                             accountId: acc.accountId,
-                            folderId: preferredFolder
+                            folderId: preferredFolder,
+                            targetRuleId: ''
                           })
                           set(selectedTabAtom, 'accounts')
                         }}
@@ -1840,6 +1939,42 @@ function renderAccountsTab() {
   const diagDraft = read(diagnosticDraftAtom)
   const diagSecret = read(diagnosticSecretAtom)
   const busy = read(busyActionAtom)
+  const loadedAccounts = page?.items ?? []
+  const backfillAccountOptions = loadedAccounts.map((acc) => ({
+    value: acc.id,
+    label: acc.enabled ? acc.label : `${acc.label}（已停用）`
+  }))
+  const selectedBackfillAccount =
+    loadedAccounts.find((acc) => acc.id === backfill.accountId) ??
+    loadedAccounts.find((acc) => acc.enabled) ??
+    loadedAccounts[0] ??
+    null
+  const backfillFolderOptions = (selectedBackfillAccount?.folders ?? []).map((f) => ({
+    value: f.id,
+    label: f.enabled ? f.name : `${f.name}（已停用）`
+  }))
+  const selectedBackfillFolderId =
+    selectedBackfillAccount &&
+    selectedBackfillAccount.folders.some((f) => f.id === backfill.folderId)
+      ? backfill.folderId
+      : (selectedBackfillAccount?.folders.find((f) => f.enabled)?.id ??
+        selectedBackfillAccount?.folders[0]?.id ??
+        '')
+  const backfillRuleCandidates = selectedBackfillAccount
+    ? (read(rulePageAtom)?.items ?? []).filter((r) => r.accountId === selectedBackfillAccount.id)
+    : []
+  const backfillRuleOptions = [
+    { value: BACKFILL_ALL_RULES_VALUE, label: '不限定规则（按全量优先级）' },
+    ...backfillRuleCandidates.map((r) => ({
+      value: r.id,
+      label: `#${r.priority} · ${r.name}${r.enabled ? '' : '（已停用）'}`
+    }))
+  ]
+  const selectedBackfillRuleValue =
+    backfill.targetRuleId && backfillRuleCandidates.some((r) => r.id === backfill.targetRuleId)
+      ? backfill.targetRuleId
+      : BACKFILL_ALL_RULES_VALUE
+  const latestBackfillJob = read(jobsAtom).find((job) => job.kind === 'backfill') ?? null
   const identityChanged =
     draft !== null && !draft.isNew && identityKeyOf(draft) !== draft.originalIdentityKey
   const proxyChanged =
@@ -2184,18 +2319,54 @@ function renderAccountsTab() {
 
       <Card title="区间补扫" description="按起止日期（含首尾）检索遗漏邮件，遵循去重且不改变日常增量水位。">
         <Stack gap="sm">
-          <Input
-            label="补扫账号 ID"
-            value={backfill.accountId}
-            placeholder="从列表选择或填写账号 ID"
-            onChange={(v) => set(backfillDraftAtom, { ...backfill, accountId: v })}
-          />
-          <Input
-            label="补扫文件夹 ID"
-            value={backfill.folderId}
-            placeholder="inbox"
-            onChange={(v) => set(backfillDraftAtom, { ...backfill, folderId: v })}
-          />
+          {backfillAccountOptions.length > 0 ? (
+            <Select
+              label="补扫账号"
+              value={selectedBackfillAccount?.id ?? ''}
+              options={backfillAccountOptions}
+              onChange={(nextAccountId) => {
+                const nextAccount = loadedAccounts.find((a) => a.id === nextAccountId)
+                const nextFolderId =
+                  nextAccount?.folders.find((f) => f.enabled)?.id ??
+                  nextAccount?.folders[0]?.id ??
+                  ''
+                set(backfillDraftAtom, {
+                  ...backfill,
+                  accountId: nextAccountId,
+                  folderId: nextFolderId,
+                  targetRuleId: ''
+                })
+              }}
+            />
+          ) : (
+            <Input
+              label="补扫账号 ID"
+              value={backfill.accountId}
+              placeholder="从列表选择或填写账号 ID"
+              onChange={(v) => set(backfillDraftAtom, { ...backfill, accountId: v })}
+            />
+          )}
+          {backfillFolderOptions.length > 0 ? (
+            <Select
+              label="补扫文件夹"
+              value={selectedBackfillFolderId}
+              options={backfillFolderOptions}
+              onChange={(nextFolderId) =>
+                set(backfillDraftAtom, {
+                  ...backfill,
+                  accountId: selectedBackfillAccount?.id ?? backfill.accountId,
+                  folderId: nextFolderId
+                })
+              }
+            />
+          ) : (
+            <Input
+              label="补扫文件夹 ID"
+              value={backfill.folderId}
+              placeholder="inbox"
+              onChange={(v) => set(backfillDraftAtom, { ...backfill, folderId: v })}
+            />
+          )}
           <Row gap="sm" align="end">
             <Input
               label="起始日期"
@@ -2210,10 +2381,16 @@ function renderAccountsTab() {
               onChange={(v) => set(backfillDraftAtom, { ...backfill, dateUntil: v })}
             />
           </Row>
-          <Input
-            label="限定规则 ID（可选，仍按全量独占语义判定）"
-            value={backfill.targetRuleId}
-            onChange={(v) => set(backfillDraftAtom, { ...backfill, targetRuleId: v })}
+          <Select
+            label="限定规则（可选，仍按全量独占语义判定）"
+            value={selectedBackfillRuleValue}
+            options={backfillRuleOptions}
+            onChange={(v) =>
+              set(backfillDraftAtom, {
+                ...backfill,
+                targetRuleId: v === BACKFILL_ALL_RULES_VALUE ? '' : v
+              })
+            }
           />
           <Button
             variant="outline"
@@ -2223,6 +2400,42 @@ function renderAccountsTab() {
           >
             提交区间补扫
           </Button>
+          {latestBackfillJob ? (
+            <Stack gap="xs">
+              <Separator />
+              <Row gap="xs" align="center" justify="between" wrap>
+                <Text size="sm" weight="medium">
+                  最近补扫任务
+                </Text>
+                <Badge tone={jobStatusBadge(latestBackfillJob.status).tone}>
+                  {jobStatusBadge(latestBackfillJob.status).label}
+                </Badge>
+              </Row>
+              <Text size="xs">{latestBackfillJob.summary}</Text>
+              <KeyValue
+                label="补扫统计"
+                items={[
+                  { label: '已处理', value: latestBackfillJob.processedCount },
+                  { label: '新增归档', value: latestBackfillJob.archivedCount },
+                  { label: '派发', value: latestBackfillJob.dispatchedCount },
+                  { label: '去重', value: latestBackfillJob.skippedDuplicateCount },
+                  {
+                    label: '失败',
+                    value: latestBackfillJob.failedCount,
+                    tone: latestBackfillJob.failedCount > 0 ? 'danger' : undefined
+                  }
+                ]}
+              />
+              {latestBackfillJob.errorSummary ? (
+                <Callout
+                  tone={latestBackfillJob.status === 'failed' ? 'danger' : 'warning'}
+                  title="补扫异常说明"
+                >
+                  {latestBackfillJob.errorSummary}
+                </Callout>
+              ) : null}
+            </Stack>
+          ) : null}
         </Stack>
       </Card>
 
@@ -3190,7 +3403,10 @@ export default function Panel() {
         onChange={(value) => {
           set(selectedTabAtom, value as TabId)
           if (value === 'records') void refreshRecords(false)
-          if (value === 'accounts') void refreshAccounts(false)
+          if (value === 'accounts') {
+            void refreshAccounts(false)
+            void refreshRules(false)
+          }
           if (value === 'rules') {
             void refreshRules(false)
             void refreshArchiveProfiles()

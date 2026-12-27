@@ -884,3 +884,25 @@ test('ImapClient enforces per-call maxBytes override in fetchFullMessage and rej
     await server.close()
   }
 })
+
+test('ImapClient throws connection_closed deterministically when examining after remote socket close', async () => {
+  const server = await startMockImapServer({})
+  const client = new ImapClient({
+    host: '127.0.0.1',
+    port: server.port,
+    tlsMode: 'plain'
+  })
+  try {
+    await client.connect()
+    await client.login('user@example.com', 'pass', false)
+    await server.close()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    await assert.rejects(
+      () => client.examine('INBOX'),
+      (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
+    )
+  } finally {
+    client.destroy()
+    await server.close().catch(() => {})
+  }
+})

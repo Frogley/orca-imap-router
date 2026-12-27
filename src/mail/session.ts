@@ -103,6 +103,14 @@ type QueuedManualTask<TClient extends ImapSessionClientLike> = {
   run: (context: { client: TClient; signal: AbortSignal }) => Promise<void>
   resolve: () => void
   reject: (err: unknown) => void
+  retriedOnReconnect?: boolean
+}
+
+function isRecoverableDisconnectError(err: unknown): boolean {
+  return (
+    err instanceof ImapError &&
+    (err.code === 'connection_closed' || err.code === 'timeout')
+  )
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -184,6 +192,7 @@ export class ImapSessionManager<
   private activeClient: TClient | null = null
   private taskQueue: Array<QueuedManualTask<TClient>> = []
   private waitWakeController: AbortController | null = null
+  private immediateReconnectForManualTask = false
 
   constructor(
     config: ImapSessionConfig,
@@ -269,6 +278,22 @@ export class ImapSessionManager<
     }
   }
 
+  private rejectRetriedQueuedTasks(err: Error): void {
+    const remaining: Array<QueuedManualTask<TClient>> = []
+    const toReject: Array<QueuedManualTask<TClient>> = []
+    for (const task of this.taskQueue) {
+      if (task.retriedOnReconnect) {
+        toReject.push(task)
+      } else {
+        remaining.push(task)
+      }
+    }
+    this.taskQueue = remaining
+    for (const task of toReject) {
+      task.reject(err)
+    }
+  }
+
   private createWaitSignal(parent: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
     const wake = new AbortController()
     this.waitWakeController = wake
@@ -297,6 +322,12 @@ export class ImapSessionManager<
         await task.run({ client, signal })
         task.resolve()
       } catch (err) {
+        if (isRecoverableDisconnectError(err) && !signal.aborted && !task.retriedOnReconnect) {
+          task.retriedOnReconnect = true
+          this.taskQueue.unshift(task)
+          this.immediateReconnectForManualTask = true
+          throw err
+        }
         task.reject(err)
         if (
           err instanceof ImapError &&
@@ -310,6 +341,7 @@ export class ImapSessionManager<
     }
     if (!signal.aborted) {
       // Restore EXAMINE on the primary/last folder after manual tasks (e.g. backfill or markAsSeen).
+      // All queued tasks above have already resolved; a disconnect here only triggers session reconnect.
       const restoreFolder = this.folders[0]
       if (restoreFolder) {
         await client.examine(restoreFolder)
@@ -419,6 +451,11 @@ export class ImapSessionManager<
         if (signal.aborted) break
 
         this.transition('ready')
+        // Run queued/retried manual tasks immediately on the fresh connection before initial sync.
+        if (this.taskQueue.length > 0) {
+          await this.drainManualTasks(client, signal)
+          if (signal.aborted) break
+        }
         await this.syncFolders(client, 'initial', signal)
         if (signal.aborted) break
 
@@ -499,13 +536,27 @@ export class ImapSessionManager<
         released = true
         await this.releaseClient(client, true)
 
+        const reconnectImmediately =
+          this.immediateReconnectForManualTask &&
+          this.taskQueue.length > 0 &&
+          !isAuthenticationError(err)
+        this.immediateReconnectForManualTask = false
+
         if (isAuthenticationError(err)) {
+          this.rejectAllQueuedTasks(err instanceof Error ? err : new Error(String(err)))
           this.nextRetryAt = null
           this.idleFolder = null
           this.transition('auth_failed')
           return
         }
 
+        if (reconnectImmediately) {
+          this.nextRetryAt = null
+          this.transition('reconnecting')
+          continue
+        }
+
+        this.rejectRetriedQueuedTasks(err instanceof Error ? err : new Error(String(err)))
         const delayMs = this.computeBackoffDelayMs(this.attempt)
         this.attempt += 1
         this.nextRetryAt = new Date(this.nowFn() + delayMs).toISOString()

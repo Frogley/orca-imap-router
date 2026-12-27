@@ -486,3 +486,247 @@ test('merges jobChanged terminal state over stale snapshotChanged, handles write
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('links backfill Select controls by account, renders in-place backfill job status, and notifies on terminal jobChanged', async () => {
+  const backfillCalls: Array<Record<string, unknown>> = []
+  const host = mockHost({
+    requests: {
+      'router.getSnapshot': () => baseSnapshot({ configRevision: 2 }),
+      'router.checkProtection': () => ({ status: 'os-keyring' }),
+      'router.listAccounts': () => ({
+        items: [
+          {
+            id: 'acc-disabled',
+            label: '停用账号',
+            enabled: false,
+            preset: '163',
+            tlsMode: 'tls',
+            sendImapId: true,
+            syncMode: 'poll',
+            pollIntervalMinutes: 10,
+            folderCount: 1,
+            enabledFolderCount: 1,
+            folders: [{ id: 'f-disabled', name: 'INBOX', enabled: true }],
+            hasProxy: false,
+            runtime: null
+          },
+          {
+            id: 'acc-1',
+            label: '主用 163',
+            enabled: true,
+            preset: '163',
+            tlsMode: 'tls',
+            sendImapId: true,
+            syncMode: 'poll',
+            pollIntervalMinutes: 10,
+            folderCount: 2,
+            enabledFolderCount: 1,
+            folders: [
+              { id: 'f-off', name: 'Drafts', enabled: false },
+              { id: 'f-inbox', name: 'INBOX', enabled: true }
+            ],
+            hasProxy: false,
+            runtime: null
+          },
+          {
+            id: 'acc-2',
+            label: '备用邮箱',
+            enabled: true,
+            preset: 'qq',
+            tlsMode: 'tls',
+            sendImapId: false,
+            syncMode: 'auto',
+            pollIntervalMinutes: 5,
+            folderCount: 1,
+            enabledFolderCount: 1,
+            folders: [{ id: 'f-alt', name: 'Archive', enabled: true }],
+            hasProxy: false,
+            runtime: null
+          }
+        ],
+        total: 3,
+        nextCursor: null,
+        configRevision: 2
+      }),
+      'router.listRules': () => ({
+        items: [
+          {
+            id: 'r-acc1',
+            name: '主用规则',
+            enabled: true,
+            priority: 10,
+            accountId: 'acc-1',
+            folderIds: [],
+            allowedSenders: [],
+            blockedSenders: [],
+            matchMode: 'all',
+            conditions: [{ field: 'subject', operator: 'contains', value: 'bill' }],
+            archiveProfileId: 'prof-1',
+            markAsRead: false,
+            target: { id: 't-1', kind: 'local', notify: true }
+          },
+          {
+            id: 'r-acc2',
+            name: '备用规则',
+            enabled: true,
+            priority: 20,
+            accountId: 'acc-2',
+            folderIds: [],
+            allowedSenders: [],
+            blockedSenders: [],
+            matchMode: 'all',
+            conditions: [{ field: 'subject', operator: 'contains', value: 'note' }],
+            archiveProfileId: 'prof-1',
+            markAsRead: false,
+            target: { id: 't-2', kind: 'local', notify: true }
+          }
+        ],
+        total: 2,
+        nextCursor: null,
+        configRevision: 2
+      }),
+      'router.listArchiveProfiles': () => emptyProfiles,
+      'router.listRecords': () => emptyRecords,
+      'router.backfill': (input) => {
+        backfillCalls.push(input)
+        return { jobId: 'job-bf-live', status: 'queued' }
+      },
+      'router.checkNow': () => ({ jobId: 'job-ck-live', status: 'queued' })
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.select({ label: '导航标签' }, 'accounts')
+
+  // Defaults to the first enabled account and its first enabled folder.
+  assert.equal(view.valueOf({ label: '补扫账号' }), 'acc-1')
+  assert.equal(view.valueOf({ label: '补扫文件夹' }), 'f-inbox')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), '__all__')
+
+  // Select account-1 rule, then switch account -> folder updates & rule resets to all.
+  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'r-acc1')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), 'r-acc1')
+  await view.select({ label: '补扫账号' }, 'acc-2')
+  assert.equal(view.valueOf({ label: '补扫文件夹' }), 'f-alt')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), '__all__')
+  const ruleSelect = view.find({ label: '限定规则（可选，仍按全量独占语义判定）' })
+  const ruleOptionValues = ((ruleSelect?.props.options ?? []) as Array<{ value: string }>).map(
+    (o) => o.value
+  )
+  assert.deepEqual(ruleOptionValues, ['__all__', 'r-acc2'])
+
+  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'r-acc2')
+  await view.type({ label: '起始日期' }, '2026-12-01', { replace: true })
+  await view.type({ label: '结束日期' }, '2026-12-05', { replace: true })
+  await view.press({ text: '提交区间补扫' })
+
+  assert.equal(backfillCalls.length, 1)
+  assert.deepEqual(backfillCalls[0], {
+    accountId: 'acc-2',
+    folderId: 'f-alt',
+    dateSince: '2026-12-01',
+    dateUntil: '2026-12-05',
+    targetRuleId: 'r-acc2'
+  })
+
+  // Queued/running backfill renders in-place inside the accounts tab.
+  await view.post('router.jobChanged', {
+    jobId: 'job-bf-live',
+    kind: 'backfill',
+    accountId: 'acc-2',
+    status: 'running',
+    processedCount: 3,
+    archivedCount: 1,
+    dispatchedCount: 1,
+    skippedDuplicateCount: 1,
+    failedCount: 0,
+    summary: '正在补扫 2026-12-01 至 2026-12-05…',
+    errorSummary: null,
+    startedAt: '2026-12-27T02:00:00.000Z',
+    updatedAt: '2026-12-27T02:00:01.000Z',
+    finishedAt: null
+  })
+  assert.ok(view.find({ text: '最近补扫任务' }))
+  assert.ok(view.find({ text: '执行中' }))
+
+  // Terminal failure updates both in-place card and top noticeAtom.
+  await view.post('router.jobChanged', {
+    jobId: 'job-bf-live',
+    kind: 'backfill',
+    accountId: 'acc-2',
+    status: 'failed',
+    processedCount: 3,
+    archivedCount: 1,
+    dispatchedCount: 1,
+    skippedDuplicateCount: 1,
+    failedCount: 1,
+    summary: '区间补扫失败。',
+    errorSummary: 'IMAP 连接已断开且重连后仍失败',
+    startedAt: '2026-12-27T02:00:00.000Z',
+    updatedAt: '2026-12-27T02:00:02.000Z',
+    finishedAt: '2026-12-27T02:00:02.000Z'
+  })
+  assert.ok(view.find({ text: '失败' }))
+  assert.ok(
+    view.find({
+      type: 'Callout',
+      label: '区间补扫失败',
+      text: /IMAP 连接已断开且重连后仍失败/
+    })
+  )
+  assert.ok(
+    view.find({
+      type: 'Callout',
+      label: '补扫异常说明',
+      text: /IMAP 连接已断开且重连后仍失败/
+    })
+  )
+  assert.ok(view.find({ label: '补扫统计' }))
+
+  // Tracked check_now completion also updates top noticeAtom.
+  await view.post('router.snapshotChanged', {
+    ...baseSnapshot({ configRevision: 2 }),
+    accounts: [
+      {
+        accountId: 'acc-2',
+        label: '备用邮箱',
+        enabled: true,
+        syncMode: 'auto',
+        effectiveMode: 'poll',
+        effectiveModeReason: 'configured_poll',
+        effectiveModeLabel: '按配置使用定时轮询',
+        state: 'polling',
+        watchedFolderCount: 1,
+        idleSupported: false,
+        attempt: 0,
+        lastCheckAt: null,
+        lastSuccessAt: null,
+        nextRetryAt: null,
+        errorSummary: null
+      }
+    ]
+  })
+  await view.select({ label: '导航标签' }, 'overview')
+  await view.press({ text: '立即检查' })
+  await view.post('router.jobChanged', {
+    jobId: 'job-ck-live',
+    kind: 'check_now',
+    accountId: 'acc-2',
+    status: 'completed',
+    processedCount: 2,
+    archivedCount: 1,
+    dispatchedCount: 1,
+    skippedDuplicateCount: 0,
+    failedCount: 0,
+    summary: '检查完成：扫描 2，归档 1，派发 1，去重 0。',
+    errorSummary: null,
+    startedAt: '2026-12-27T02:01:00.000Z',
+    updatedAt: '2026-12-27T02:01:01.000Z',
+    finishedAt: '2026-12-27T02:01:01.000Z'
+  })
+  assert.ok(view.find({ label: '立即检查已完成' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
