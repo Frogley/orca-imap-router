@@ -525,6 +525,7 @@ test('enqueueTask interrupts IDLE cleanly, runs serially with generic client, an
 test('retries queued manual task immediately with zero backoff when idle polling socket disconnected', async () => {
   const events: string[] = []
   const backoffSleeps: number[] = []
+  const fixedNow = Date.parse('2026-12-27T02:00:00.000Z')
   let clientSeq = 0
   let taskAttempts = 0
   let wakePollSleep!: () => void
@@ -549,6 +550,7 @@ test('retries queued manual task immediately with zero backoff when idle polling
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
       createClient: () => {
         clientSeq += 1
         const connId = clientSeq
@@ -575,8 +577,7 @@ test('retries queued manual task immediately with zero backoff when idle polling
         }
       },
       sleep: async (ms, signal) => {
-        // Polling sleep is long (10m); backoff sleep is <= 300s (first retry is ~5s).
-        if (ms >= 10 * 60 * 1000) {
+        if (ms === 10 * 60 * 1000) {
           events.push('poll-sleep-start')
           wakePollSleep()
           await new Promise<void>((resolve) => {
@@ -624,13 +625,101 @@ test('retries queued manual task immediately with zero backoff when idle polling
   await loop
 })
 
+test('retries queued manual task immediately with zero backoff when IDLE DONE disconnects', async () => {
+  const backoffSleeps: number[] = []
+  const events: string[] = []
+  const fixedNow = Date.parse('2026-12-27T02:00:00.000Z')
+  let connSeq = 0
+  let resolveIdleEntered!: () => void
+  const idleEntered = new Promise<void>((resolve) => {
+    resolveIdleEntered = resolve
+  })
+
+  const manager = new ImapSessionManager<{ connId: number } & ImapSessionClientLike>(
+    {
+      host: 'imap.example.invalid',
+      port: 993,
+      tlsMode: 'tls',
+      username: 'user@example.invalid',
+      password: 'secret',
+      sendImapId: false,
+      syncMode: 'auto',
+      pollIntervalMinutes: 10,
+      folders: ['INBOX']
+    },
+    {
+      now: () => fixedNow,
+      createClient: () => {
+        connSeq += 1
+        const connId = connSeq
+        return {
+          connId,
+          supportsIdle: true,
+          supportsWakeSignal: true,
+          async connect() {
+            events.push(`connect:${connId}`)
+          },
+          async login() {},
+          async examine(folder) {
+            return { folder, exists: 0, uidValidity: 1, uidNext: 1 }
+          },
+          async idle(signal, _timeoutMs, wakeSignal) {
+            if (connId === 1) {
+              resolveIdleEntered()
+              await new Promise<void>((resolve) => {
+                const done = () => resolve()
+                if (signal.aborted || wakeSignal?.aborted) return done()
+                signal.addEventListener('abort', done, { once: true })
+                wakeSignal?.addEventListener('abort', done, { once: true })
+              })
+              if (wakeSignal?.aborted) {
+                throw new ImapError('connection_closed', 'socket dropped during IDLE DONE')
+              }
+              return 'aborted'
+            }
+            return new Promise((resolve) => {
+              if (signal.aborted) return resolve('aborted')
+              signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+            })
+          },
+          async close() {},
+          destroy() {
+            events.push(`destroy:${connId}`)
+          }
+        }
+      },
+      sleep: async (ms) => {
+        backoffSleeps.push(ms)
+      }
+    }
+  )
+
+  const loop = manager.start()
+  await idleEntered
+  await manager.enqueueTask(async ({ client }) => {
+    events.push(`task:conn:${client.connId}`)
+  })
+
+  assert.equal(connSeq, 2)
+  assert.deepEqual(backoffSleeps, [])
+  assert.ok(events.includes('task:conn:2'))
+  await manager.stop(500)
+  await loop
+})
+
 test('rejects retried manual task without infinite loop when second attempt or reconnect fails', async () => {
+  const fixedNow = Date.parse('2026-12-27T02:00:00.000Z')
+
   // Case A: fresh reconnected session still throws connection_closed during task execution.
   const backoffDelaysA: number[] = []
   let taskAttemptsA = 0
   let resolvePollingA!: () => void
   const enteredPollingA = new Promise<void>((resolve) => {
     resolvePollingA = resolve
+  })
+  let resolveBackoffA!: () => void
+  const sawBackoffA = new Promise<void>((resolve) => {
+    resolveBackoffA = resolve
   })
 
   const managerA = new ImapSessionManager(
@@ -646,10 +735,11 @@ test('rejects retried manual task without infinite loop when second attempt or r
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
       random: () => 0.5,
       createClient: () => createFakeClient({ supportsIdle: false }),
       sleep: async (ms, signal) => {
-        if (ms >= 10 * 60 * 1000) {
+        if (ms === 10 * 60 * 1000) {
           resolvePollingA()
           await new Promise<void>((resolve) => {
             if (signal.aborted) return resolve()
@@ -658,6 +748,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
           return
         }
         backoffDelaysA.push(ms)
+        resolveBackoffA()
         await new Promise<void>((resolve) => {
           if (signal.aborted) return resolve()
           signal.addEventListener('abort', () => resolve(), { once: true })
@@ -676,7 +767,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
       }),
     (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
   )
-  await new Promise((resolve) => setTimeout(resolve, 15))
+  await sawBackoffA
   assert.equal(taskAttemptsA, 2)
   assert.deepEqual(backoffDelaysA, [5_000])
   await managerA.stop(500)
@@ -688,6 +779,10 @@ test('rejects retried manual task without infinite loop when second attempt or r
   let resolvePollingB!: () => void
   const enteredPollingB = new Promise<void>((resolve) => {
     resolvePollingB = resolve
+  })
+  let resolveBackoffB!: () => void
+  const sawBackoffB = new Promise<void>((resolve) => {
+    resolveBackoffB = resolve
   })
 
   const managerB = new ImapSessionManager(
@@ -703,6 +798,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
       random: () => 0.5,
       createClient: () => {
         connectsB += 1
@@ -717,7 +813,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
         })
       },
       sleep: async (ms, signal) => {
-        if (ms >= 10 * 60 * 1000) {
+        if (ms === 10 * 60 * 1000) {
           resolvePollingB()
           await new Promise<void>((resolve) => {
             if (signal.aborted) return resolve()
@@ -726,6 +822,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
           return
         }
         backoffDelaysB.push(ms)
+        resolveBackoffB()
         await new Promise<void>((resolve) => {
           if (signal.aborted) return resolve()
           signal.addEventListener('abort', () => resolve(), { once: true })
@@ -743,7 +840,7 @@ test('rejects retried manual task without infinite loop when second attempt or r
       }),
     (err: unknown) => err instanceof ImapError && err.code === 'timeout'
   )
-  await new Promise((resolve) => setTimeout(resolve, 15))
+  await sawBackoffB
   assert.equal(connectsB, 2)
   assert.deepEqual(backoffDelaysB, [5_000])
   await managerB.stop(500)
@@ -751,11 +848,16 @@ test('rejects retried manual task without infinite loop when second attempt or r
 })
 
 test('restore EXAMINE failure after manual task completes does not reject the resolved task', async () => {
+  const fixedNow = Date.parse('2026-12-27T02:00:00.000Z')
   let examineCount = 0
   let taskCompleted = false
   let resolvePolling!: () => void
   const enteredPolling = new Promise<void>((resolve) => {
     resolvePolling = resolve
+  })
+  let resolveReconnectBackoff!: () => void
+  const sawReconnectBackoff = new Promise<void>((resolve) => {
+    resolveReconnectBackoff = resolve
   })
 
   const manager = new ImapSessionManager(
@@ -771,6 +873,8 @@ test('restore EXAMINE failure after manual task completes does not reject the re
       folders: ['INBOX']
     },
     {
+      now: () => fixedNow,
+      random: () => 0.5,
       createClient: () =>
         createFakeClient({
           supportsIdle: false,
@@ -783,8 +887,10 @@ test('restore EXAMINE failure after manual task completes does not reject the re
           }
         }),
       sleep: async (ms, signal) => {
-        if (ms >= 10 * 60 * 1000) {
+        if (ms === 10 * 60 * 1000) {
           resolvePolling()
+        } else {
+          resolveReconnectBackoff()
         }
         await new Promise<void>((resolve) => {
           if (signal.aborted) return resolve()
@@ -799,7 +905,10 @@ test('restore EXAMINE failure after manual task completes does not reject the re
   await manager.enqueueTask(async () => {
     taskCompleted = true
   })
+  await sawReconnectBackoff
   assert.equal(taskCompleted, true)
+  assert.equal(examineCount, 2)
+  assert.equal(manager.getSnapshot().state, 'reconnecting')
   await manager.stop(500)
   await loop
 })

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AccountCoordinator } from './coordinator.ts'
+import { ImapError } from './mail/imap.ts'
 import type { OrcaCliClient } from './orca-cli.ts'
-import { RouterStore } from './store.ts'
+import { RouterStore, StoreError } from './store.ts'
 import type { SyncImapClientLike } from './sync.ts'
 import {
   DEFAULT_SUBDIRECTORY_TEMPLATE,
@@ -306,4 +307,121 @@ test('M22 auto mode never spawns a second short connection while initial secret 
   assert.equal(connects, 1)
   assert.equal(maxActive, 1)
   await coordinator.stopAll(1500)
+})
+
+test('multi-folder checkNow skips already-completed folders on reconnect retry and preserves secret_missing StoreError', async () => {
+  const { store, config } = createStoreWithAccount('poll', true)
+  const twoFolderConfig: RouterConfig = {
+    ...config,
+    accounts: [
+      {
+        ...config.accounts[0],
+        folders: [
+          { id: 'folder-a', name: 'FolderA', enabled: true },
+          { id: 'folder-b', name: 'FolderB', enabled: true }
+        ]
+      }
+    ]
+  }
+  const fixedNow = Date.parse('2026-12-27T02:00:00.000Z')
+  const examineCalls: string[] = []
+  const syncedFolders: string[] = []
+  let activeFolder = ''
+  let connSeq = 0
+  let inCheckNow = false
+  let droppedFolderBOnce = false
+  let resolvePolling!: () => void
+  const enteredPolling = new Promise<void>((resolve) => {
+    resolvePolling = resolve
+  })
+
+  const coordinator = new AccountCoordinator({
+    store,
+    cli: noopCli,
+    now: () => fixedNow,
+    sleep: async (ms, signal) => {
+      if (ms === 5 * 60 * 1000) {
+        resolvePolling()
+      }
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve()
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    },
+    createClient: () => {
+      connSeq += 1
+      const connId = connSeq
+      const base = createFakeSyncClient([], false, 0)
+      return {
+        ...base,
+        async examine(folder) {
+          activeFolder = folder
+          examineCalls.push(`c${connId}:${folder}`)
+          if (inCheckNow && folder === 'FolderB' && connId === 1 && !droppedFolderBOnce) {
+            droppedFolderBOnce = true
+            throw new ImapError('connection_closed', 'FolderB dropped')
+          }
+          return { folder, exists: 0, uidValidity: 10, uidNext: 1 }
+        },
+        async searchLatestUids() {
+          if (inCheckNow) {
+            syncedFolders.push(activeFolder)
+          }
+          return []
+        }
+      }
+    }
+  })
+
+  await coordinator.reconcile(twoFolderConfig)
+  await enteredPolling
+  examineCalls.length = 0
+  syncedFolders.length = 0
+  inCheckNow = true
+
+  const results = await coordinator.triggerCheckNow('acc-1', ['folder-a', 'folder-b'])
+  assert.deepEqual(
+    results.map((r) => r.folderId),
+    ['folder-a', 'folder-b']
+  )
+  assert.equal(results.every((r) => r.status === 'complete'), true)
+  // FolderA completed during conn 1 and was skipped when conn 2 retried checkNow; only FolderB ran again.
+  assert.equal(
+    examineCalls.filter((e) => e === 'c1:FolderA').length,
+    1
+  )
+  assert.equal(
+    syncedFolders.filter((f) => f === 'FolderA').length,
+    0
+  )
+  assert.equal(droppedFolderBOnce, true)
+  assert.equal(connSeq, 2)
+  await coordinator.stopAll(1500)
+
+  // Missing secret during non-manual session start propagates StoreError('secret_missing').
+  const missing = createStoreWithAccount('poll', true)
+  missing.store.resolveAccountSecrets = async () => {
+    throw new StoreError('secret_missing', 'missing secret')
+  }
+  const cMissing = new AccountCoordinator({
+    store: missing.store,
+    cli: noopCli,
+    createClient: () => createFakeSyncClient([], false, 0)
+  })
+  await cMissing.reconcile(missing.config)
+  await assert.rejects(
+    () => cMissing.triggerCheckNow('acc-1'),
+    (err: unknown) => err instanceof StoreError && err.code === 'secret_missing'
+  )
+  await assert.rejects(
+    () =>
+      cMissing.triggerBackfill({
+        accountId: 'acc-1',
+        folderId: 'inbox',
+        dateSince: '2026-12-01',
+        dateUntil: '2026-12-02'
+      }),
+    (err: unknown) => err instanceof StoreError && err.code === 'secret_missing'
+  )
+  await cMissing.stopAll(1500)
 })

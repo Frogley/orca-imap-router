@@ -507,6 +507,17 @@ export class ImapSessionManager<
                 this.transition('polling')
                 continue
               }
+              if (
+                waitCtl.signal.aborted &&
+                this.taskQueue.length > 0 &&
+                isRecoverableDisconnectError(err)
+              ) {
+                const head = this.taskQueue[0]
+                if (head && !head.retriedOnReconnect) {
+                  head.retriedOnReconnect = true
+                  this.immediateReconnectForManualTask = true
+                }
+              }
               throw err
             }
           } else {

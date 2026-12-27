@@ -966,8 +966,15 @@ function registerHandlers(state: WorkerState): void {
       if (typeof input.targetRuleId !== 'string' || !isSafeStorageKeySegment(input.targetRuleId)) {
         throw makeHostError('invalid_params', 'targetRuleId 参数无效。')
       }
-      if (!cfg?.rules.some((r) => r.id === input.targetRuleId)) {
+      const targetRule = cfg?.rules.find((r) => r.id === input.targetRuleId)
+      if (!targetRule) {
         throw makeHostError('invalid_params', '指定的 targetRuleId 不存在。')
+      }
+      if (targetRule.accountId !== account.id) {
+        throw makeHostError('invalid_params', '指定的 targetRuleId 不属于当前账号。')
+      }
+      if (targetRule.folderIds.length > 0 && !targetRule.folderIds.includes(input.folderId)) {
+        throw makeHostError('invalid_params', '指定的 targetRuleId 不适用于当前文件夹。')
       }
       targetRuleId = input.targetRuleId
     }
@@ -1488,10 +1495,16 @@ function classifyJobErrorCode(err: unknown): string {
   return 'unknown_error'
 }
 
-function mapJobErrorSummary(code: string, kind: 'backfill' | 'check_now'): string {
+function mapJobErrorSummary(
+  code: string,
+  kind: 'backfill' | 'check_now',
+  isManualMode = false
+): string {
   switch (code) {
     case 'connection_closed':
-      return 'IMAP 连接已断开且重连后仍失败'
+      return isManualMode
+        ? 'IMAP 连接已断开，请稍后重试'
+        : 'IMAP 连接已断开且重连后仍失败'
     case 'auth_failed':
       return '邮箱认证失败，请检查授权码'
     case 'timeout':
@@ -1509,8 +1522,19 @@ function mapJobErrorSummary(code: string, kind: 'backfill' | 'check_now'): strin
         ? '补扫日期或文件夹参数无效，请核对后重试'
         : '检查参数无效，请核对账号与文件夹配置'
     case 'store_keyring_unavailable':
+      return '系统钥匙串不可用，请检查系统钥匙串状态后重试'
     case 'store_secret_missing':
-      return '系统钥匙串不可用或授权码缺失，请重新输入授权码'
+      return '已保存授权码缺失，请编辑账号重新输入授权码'
+    case 'archive_corrupt':
+      return '本地归档元数据已损坏，请检查归档目录'
+    case 'archive_exists_conflict':
+      return '本地归档目录冲突，已拒绝覆盖'
+    case 'archive_path_escape':
+    case 'archive_symlink_escape':
+    case 'archive_invalid_profile':
+      return '本地归档路径无效或越界，请检查归档策略配置'
+    case 'archive_io_failed':
+      return '本地归档目录不可写或 IO 失败'
     case 'account_disabled':
       return '账号已停用，请先启用账号后重试'
     case 'folder_not_found':
@@ -1587,8 +1611,10 @@ async function runCheckNowJob(
   } catch (err) {
     const finishedAt = new Date(state.nowFn()).toISOString()
     const code = classifyJobErrorCode(err)
+    const cfg = await loadConfigSafe(state)
+    const isManualMode = cfg?.accounts.find((a) => a.id === accountId)?.syncMode === 'manual'
     if (!state.stopping) {
-      state.orca.log(`check_now job failed jobId=${jobId} accountId=${accountId} code=${code}`)
+      state.orca.log(`check_now job failed jobId=${jobId} code=${code}`)
     }
     recordJob(
       state,
@@ -1596,7 +1622,7 @@ async function runCheckNowJob(
         ...base,
         status: state.stopping ? 'aborted' : 'failed',
         summary: state.stopping ? '检查任务随插件停用中止。' : '立即检查失败。',
-        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'check_now'),
+        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'check_now', isManualMode),
         updatedAt: finishedAt,
         finishedAt
       },
@@ -1671,8 +1697,10 @@ async function runBackfillJob(
   } catch (err) {
     const finishedAt = new Date(state.nowFn()).toISOString()
     const code = classifyJobErrorCode(err)
+    const cfg = await loadConfigSafe(state)
+    const isManualMode = cfg?.accounts.find((a) => a.id === input.accountId)?.syncMode === 'manual'
     if (!state.stopping) {
-      state.orca.log(`backfill job failed jobId=${jobId} accountId=${input.accountId} code=${code}`)
+      state.orca.log(`backfill job failed jobId=${jobId} code=${code}`)
     }
     recordJob(
       state,
@@ -1680,7 +1708,7 @@ async function runBackfillJob(
         ...base,
         status: state.stopping ? 'aborted' : 'failed',
         summary: state.stopping ? '补扫任务随插件停用中止。' : '区间补扫失败。',
-        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'backfill'),
+        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'backfill', isManualMode),
         updatedAt: finishedAt,
         finishedAt
       },

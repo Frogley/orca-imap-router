@@ -7,7 +7,7 @@ import {
 } from './mail/session.ts'
 import type { LocalNotifyFn } from './dispatch.ts'
 import type { OrcaCliClient } from './orca-cli.ts'
-import type { RouterStore } from './store.ts'
+import { StoreError, type RouterStore } from './store.ts'
 import {
   backfillFolder,
   syncFolder,
@@ -65,6 +65,7 @@ type AccountRuntime = {
   controller: AbortController
   lastSnapshot: ImapSessionSnapshot | null
   lastSyncError: string | null
+  lastStartError: StoreError | null
   lastCheckAt: string | null
   lastSuccessAt: string | null
 }
@@ -226,6 +227,7 @@ export class AccountCoordinator {
         controller: new AbortController(),
         lastSnapshot: null,
         lastSyncError: null,
+        lastStartError: null,
         lastCheckAt: existing?.lastCheckAt ?? null,
         lastSuccessAt: existing?.lastSuccessAt ?? null
       }
@@ -265,7 +267,9 @@ export class AccountCoordinator {
     let secrets: { password: string; proxyUrl?: string }
     try {
       secrets = await this.deps.store.resolveAccountSecrets(runtime.account.id)
+      runtime.lastStartError = null
     } catch (err) {
+      runtime.lastStartError = err instanceof StoreError ? err : null
       runtime.lastSyncError = sanitizeCoordinatorError(err)
       this.emitSnapshots()
       return
@@ -399,12 +403,15 @@ export class AccountCoordinator {
     }
     const expectedGen = runtime.generation
     const activeConfig = this.config
-    const results: SyncFolderResult[] = []
+    const resultsByFolder = new Map<string, SyncFolderResult>()
 
     const exec = async (client: SyncImapClientLike, signal: AbortSignal) => {
       runtime.lastCheckAt = new Date(this.nowFn()).toISOString()
       await this.deps.store.withAccountLock(accountId, async () => {
         for (const folder of targetFolders) {
+          if (resultsByFolder.get(folder.id)?.status === 'complete') {
+            continue
+          }
           const res = await syncFolder({
             config: activeConfig,
             accountId,
@@ -422,7 +429,7 @@ export class AccountCoordinator {
               isStale: () => this.stopped || runtime.generation !== expectedGen
             }
           })
-          results.push(res)
+          resultsByFolder.set(folder.id, res)
         }
       })
       runtime.lastSuccessAt = new Date(this.nowFn()).toISOString()
@@ -437,6 +444,9 @@ export class AccountCoordinator {
         await runtime.startingPromise
       }
       if (!runtime.session) {
+        if (runtime.lastStartError) {
+          throw new StoreError(runtime.lastStartError.code, 'Account credential unavailable')
+        }
         throw new Error(
           runtime.lastSyncError ?? `Account "${accountId}" session is not ready`
         )
@@ -445,7 +455,9 @@ export class AccountCoordinator {
         await exec(client, signal)
       })
     }
-    return results
+    return targetFolders
+      .map((f) => resultsByFolder.get(f.id))
+      .filter((r): r is SyncFolderResult => Boolean(r))
   }
 
   async triggerBackfill(input: {
@@ -507,6 +519,9 @@ export class AccountCoordinator {
         await runtime.startingPromise
       }
       if (!runtime.session) {
+        if (runtime.lastStartError) {
+          throw new StoreError(runtime.lastStartError.code, 'Account credential unavailable')
+        }
         throw new Error(
           runtime.lastSyncError ?? `Account "${input.accountId}" session is not ready`
         )

@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import net from 'node:net'
+import { Duplex } from 'node:stream'
 import { test } from 'node:test'
 import { PLUGIN_ID, PLUGIN_VERSION } from '../types.ts'
 import {
@@ -885,24 +886,114 @@ test('ImapClient enforces per-call maxBytes override in fetchFullMessage and rej
   }
 })
 
-test('ImapClient throws connection_closed deterministically when examining after remote socket close', async () => {
+test('ImapClient throws connection_closed deterministically on remote close and half-open read EOF', async () => {
   const server = await startMockImapServer({})
-  const client = new ImapClient({
+  const closedClient = new ImapClient({
     host: '127.0.0.1',
     port: server.port,
     tlsMode: 'plain'
   })
   try {
-    await client.connect()
-    await client.login('user@example.com', 'pass', false)
+    await closedClient.connect()
+    await closedClient.login('user@example.com', 'pass', false)
     await server.close()
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    // Ensure client processes close event without a flaky fixed timeout race.
     await assert.rejects(
-      () => client.examine('INBOX'),
+      async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await closedClient.examine('INBOX')
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      },
       (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
     )
   } finally {
-    client.destroy()
+    closedClient.destroy()
     await server.close().catch(() => {})
+  }
+
+  // Case 1: peer sends read EOF before EXAMINE -> fails immediately without writing EXAMINE.
+  const writtenBeforeEof: string[] = []
+  let sock1!: Duplex
+  const clientBeforeEof = new ImapClient({
+    host: '127.0.0.1',
+    port: 143,
+    tlsMode: 'plain',
+    commandTimeoutMs: 5_000,
+    transportFactory: async () => {
+      sock1 = new Duplex({
+        allowHalfOpen: true,
+        read() {},
+        write(chunk, _enc, cb) {
+          const text = chunk.toString('utf8')
+          writtenBeforeEof.push(text)
+          if (text.includes('LOGIN')) {
+            sock1.push(Buffer.from('A0001 OK LOGIN completed\r\n'))
+          } else if (text.includes('CAPABILITY')) {
+            sock1.push(Buffer.from('* CAPABILITY IMAP4rev1\r\nA0002 OK CAPABILITY completed\r\n'))
+          }
+          cb()
+        }
+      })
+      queueMicrotask(() => sock1.push(Buffer.from('* OK Mock ready\r\n')))
+      return sock1
+    }
+  })
+  try {
+    await clientBeforeEof.connect()
+    await clientBeforeEof.login('user@example.com', 'pass', false)
+    const ended = new Promise<void>((resolve) => sock1.once('end', resolve))
+    sock1.push(null)
+    await ended
+    const beforeCount = writtenBeforeEof.length
+    const started = Date.now()
+    await assert.rejects(
+      () => clientBeforeEof.examine('INBOX'),
+      (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
+    )
+    assert.ok(Date.now() - started < 1_000)
+    assert.equal(writtenBeforeEof.length, beforeCount)
+  } finally {
+    clientBeforeEof.destroy()
+  }
+
+  // Case 2: peer sends read EOF while EXAMINE awaits response -> rejects immediately, not after timeout.
+  let sock2!: Duplex
+  const clientDuringEof = new ImapClient({
+    host: '127.0.0.1',
+    port: 143,
+    tlsMode: 'plain',
+    commandTimeoutMs: 5_000,
+    transportFactory: async () => {
+      sock2 = new Duplex({
+        allowHalfOpen: true,
+        read() {},
+        write(chunk, _enc, cb) {
+          const text = chunk.toString('utf8')
+          if (text.includes('LOGIN')) {
+            sock2.push(Buffer.from('A0001 OK LOGIN completed\r\n'))
+          } else if (text.includes('CAPABILITY')) {
+            sock2.push(Buffer.from('* CAPABILITY IMAP4rev1\r\nA0002 OK CAPABILITY completed\r\n'))
+          } else if (text.includes('EXAMINE')) {
+            queueMicrotask(() => sock2.push(null))
+          }
+          cb()
+        }
+      })
+      queueMicrotask(() => sock2.push(Buffer.from('* OK Mock ready\r\n')))
+      return sock2
+    }
+  })
+  try {
+    await clientDuringEof.connect()
+    await clientDuringEof.login('user@example.com', 'pass', false)
+    const started = Date.now()
+    await assert.rejects(
+      () => clientDuringEof.examine('INBOX'),
+      (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
+    )
+    assert.ok(Date.now() - started < 1_000)
+  } finally {
+    clientDuringEof.destroy()
   }
 })

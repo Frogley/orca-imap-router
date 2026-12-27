@@ -288,7 +288,166 @@ let chatListReqSeq = 0
 let diagReqSeq = 0
 let localSeq = 0
 const trackedJobIds = new Set<string>()
-const BACKFILL_ALL_RULES_VALUE = '__all__'
+const BACKFILL_RULE_ALL_OPTION = 'all'
+const MAX_BACKFILL_PAGINATION_PAGES = 20
+
+function encodeBackfillRuleOption(ruleId: string): string {
+  return ruleId ? `rule:${ruleId}` : BACKFILL_RULE_ALL_OPTION
+}
+
+function decodeBackfillRuleOption(optionValue: string): string {
+  if (optionValue === BACKFILL_RULE_ALL_OPTION) return ''
+  if (optionValue.startsWith('rule:')) return optionValue.slice('rule:'.length)
+  return ''
+}
+
+type BackfillSelectionState = {
+  accountId: string
+  account: AccountSummaryDto | null
+  accountStatus: 'empty' | 'resolved' | 'unloaded' | 'missing'
+  folderId: string
+  folderStatus: 'empty' | 'resolved' | 'missing'
+  targetRuleId: string
+  ruleStatus: 'all' | 'resolved' | 'unloaded' | 'missing' | 'wrong_account' | 'wrong_folder'
+  accountOptions: Array<{ value: string; label: string }>
+  folderOptions: Array<{ value: string; label: string }>
+  ruleOptions: Array<{ value: string; label: string }>
+  selectedRuleOptionValue: string
+  blockingMessage: string | null
+}
+
+function resolveBackfillSelection(params: {
+  draft: BackfillDraft
+  accountPage: AccountPageDto | null
+  rulePage: RulePageDto | null
+}): BackfillSelectionState {
+  const { draft, accountPage, rulePage } = params
+  const accounts = accountPage?.items ?? []
+  const accountsComplete = accountPage !== null && accountPage.nextCursor === null
+  const rules = rulePage?.items ?? []
+  const rulesComplete = rulePage !== null && rulePage.nextCursor === null
+
+  const accountOptions = accounts.map((acc) => ({
+    value: acc.id,
+    label: acc.enabled ? acc.label : `${acc.label}（已停用）`
+  }))
+
+  let accountId = draft.accountId.trim()
+  let account: AccountSummaryDto | null = null
+  let accountStatus: BackfillSelectionState['accountStatus'] = 'empty'
+
+  if (!accountId) {
+    account = accounts.find((a) => a.enabled) ?? accounts[0] ?? null
+    if (account) {
+      accountId = account.id
+      accountStatus = 'resolved'
+    } else {
+      accountStatus = 'empty'
+    }
+  } else {
+    account = accounts.find((a) => a.id === accountId) ?? null
+    if (account) {
+      accountStatus = 'resolved'
+    } else {
+      accountStatus = accountsComplete ? 'missing' : 'unloaded'
+    }
+  }
+
+  const folderOptions = (account?.folders ?? []).map((f) => ({
+    value: f.id,
+    label: f.enabled ? f.name : `${f.name}（已停用）`
+  }))
+
+  let folderId = draft.folderId.trim()
+  let folderStatus: BackfillSelectionState['folderStatus'] = 'empty'
+  if (accountStatus === 'resolved' && account) {
+    if (!folderId) {
+      folderId = account.folders.find((f) => f.enabled)?.id ?? account.folders[0]?.id ?? ''
+      folderStatus = folderId ? 'resolved' : 'empty'
+    } else if (account.folders.some((f) => f.id === folderId)) {
+      folderStatus = 'resolved'
+    } else {
+      folderStatus = 'missing'
+    }
+  } else if (folderId) {
+    folderStatus = 'empty'
+  }
+
+  const applicableRules =
+    accountStatus === 'resolved' && account
+      ? rules.filter(
+          (r) =>
+            r.accountId === account.id &&
+            (r.folderIds.length === 0 || !folderId || r.folderIds.includes(folderId))
+        )
+      : []
+
+  const ruleOptions = [
+    { value: BACKFILL_RULE_ALL_OPTION, label: '不限定规则（按全量优先级）' },
+    ...applicableRules.map((r) => ({
+      value: encodeBackfillRuleOption(r.id),
+      label: `#${r.priority} · ${r.name}${r.enabled ? '' : '（已停用）'}`
+    }))
+  ]
+
+  const targetRuleId = draft.targetRuleId.trim()
+  let ruleStatus: BackfillSelectionState['ruleStatus'] = 'all'
+  let selectedRuleOptionValue = BACKFILL_RULE_ALL_OPTION
+
+  if (targetRuleId) {
+    const matchedRule = rules.find((r) => r.id === targetRuleId)
+    if (!matchedRule) {
+      ruleStatus = rulesComplete ? 'missing' : 'unloaded'
+      selectedRuleOptionValue = ''
+    } else if (accountStatus === 'resolved' && account && matchedRule.accountId !== account.id) {
+      ruleStatus = 'wrong_account'
+      selectedRuleOptionValue = ''
+    } else if (
+      accountStatus === 'resolved' &&
+      matchedRule.folderIds.length > 0 &&
+      folderId &&
+      !matchedRule.folderIds.includes(folderId)
+    ) {
+      ruleStatus = 'wrong_folder'
+      selectedRuleOptionValue = ''
+    } else {
+      ruleStatus = 'resolved'
+      selectedRuleOptionValue = encodeBackfillRuleOption(targetRuleId)
+    }
+  }
+
+  let blockingMessage: string | null = null
+  if (accountStatus === 'unloaded') {
+    blockingMessage = '已选补扫账号尚未出现在当前分页中，请先点击「加载更多账号」后再提交，避免误操作其他账号。'
+  } else if (accountStatus === 'missing') {
+    blockingMessage = '已选补扫账号不存在或已被删除，请重新选择账号。'
+  } else if (folderStatus === 'missing') {
+    blockingMessage = '已选补扫文件夹在当前账号中不存在，请重新选择文件夹。'
+  } else if (ruleStatus === 'unloaded') {
+    blockingMessage = '已选限定规则尚未出现在当前分页中，请先点击「加载更多规则」或显式改为「不限定规则」。'
+  } else if (ruleStatus === 'missing') {
+    blockingMessage = '已选限定规则已不存在，请重新选择规则或显式改为「不限定规则」。'
+  } else if (ruleStatus === 'wrong_account') {
+    blockingMessage = '已选限定规则不属于当前补扫账号，请重新选择规则或显式改为「不限定规则」。'
+  } else if (ruleStatus === 'wrong_folder') {
+    blockingMessage = '已选限定规则不适用于当前补扫文件夹，请更换文件夹或重新选择规则。'
+  }
+
+  return {
+    accountId,
+    account,
+    accountStatus,
+    folderId,
+    folderStatus,
+    targetRuleId,
+    ruleStatus,
+    accountOptions,
+    folderOptions,
+    ruleOptions,
+    selectedRuleOptionValue,
+    blockingMessage
+  }
+}
 
 function nextLocalId(prefix: string): string {
   localSeq += 1
@@ -489,8 +648,16 @@ function clearDiagnosticSecrets(): void {
   set(diagnosticSecretAtom, { password: '' })
 }
 
-function mergeJob(next: JobSnapshotDto): void {
-  set(jobsAtom, mergeJobsList(read(jobsAtom), [next]))
+function applyIncomingJobs(incoming: readonly JobSnapshotDto[]): void {
+  if (incoming.length === 0) return
+  const merged = mergeJobsList(read(jobsAtom), incoming)
+  set(jobsAtom, merged)
+  const incomingIds = new Set(incoming.map((job) => job.jobId))
+  for (const job of merged) {
+    if (incomingIds.has(job.jobId)) {
+      notifyTrackedJobTerminal(job)
+    }
+  }
 }
 
 function notifyTrackedJobTerminal(job: JobSnapshotDto): boolean {
@@ -528,32 +695,59 @@ function notifyTrackedJobTerminal(job: JobSnapshotDto): boolean {
 function syncBackfillDefaults(accounts: readonly AccountSummaryDto[]): void {
   if (accounts.length === 0) return
   const draft = read(backfillDraftAtom)
-  const matchedAccount =
-    accounts.find((a) => a.id === draft.accountId) ??
-    accounts.find((a) => a.enabled) ??
-    accounts[0]
-  const nextAccountId = matchedAccount.id
-  const nextFolderId = matchedAccount.folders.some((f) => f.id === draft.folderId)
-    ? draft.folderId
-    : (matchedAccount.folders.find((f) => f.enabled)?.id ?? matchedAccount.folders[0]?.id ?? '')
-  const rules = read(rulePageAtom)?.items
-  const nextTargetRuleId =
-    draft.targetRuleId &&
-    rules &&
-    !rules.some((r) => r.id === draft.targetRuleId && r.accountId === nextAccountId)
-      ? ''
-      : draft.targetRuleId
-  if (
-    nextAccountId !== draft.accountId ||
-    nextFolderId !== draft.folderId ||
-    nextTargetRuleId !== draft.targetRuleId
-  ) {
+  // Never rewrite an explicit accountId or clear targetRuleId based on a partial page.
+  if (!draft.accountId.trim()) {
+    const preferredAccount = accounts.find((a) => a.enabled) ?? accounts[0]
+    const preferredFolderId =
+      preferredAccount.folders.find((f) => f.enabled)?.id ??
+      preferredAccount.folders[0]?.id ??
+      ''
     set(backfillDraftAtom, {
       ...draft,
-      accountId: nextAccountId,
-      folderId: nextFolderId,
-      targetRuleId: nextTargetRuleId
+      accountId: preferredAccount.id,
+      folderId: preferredFolderId
     })
+    return
+  }
+  if (!draft.folderId.trim()) {
+    const matchedAccount = accounts.find((a) => a.id === draft.accountId.trim())
+    if (!matchedAccount) return
+    const preferredFolderId =
+      matchedAccount.folders.find((f) => f.enabled)?.id ??
+      matchedAccount.folders[0]?.id ??
+      ''
+    if (preferredFolderId) {
+      set(backfillDraftAtom, {
+        ...draft,
+        folderId: preferredFolderId
+      })
+    }
+  }
+}
+
+async function ensureAccountLoadedForBackfill(accountId: string): Promise<void> {
+  if (!accountId.trim()) return
+  for (let i = 0; i < MAX_BACKFILL_PAGINATION_PAGES; i += 1) {
+    const currentPage = read(accountPageAtom)
+    if (!currentPage) {
+      await refreshAccounts(false)
+      continue
+    }
+    const prevCursor = currentPage.nextCursor
+    const prevCount = currentPage.items.length
+    if (currentPage.items.some((a) => a.id === accountId) || !prevCursor) {
+      return
+    }
+    await refreshAccounts(true)
+    const afterPage = read(accountPageAtom)
+    if (
+      !afterPage ||
+      afterPage.items.some((a) => a.id === accountId) ||
+      !afterPage.nextCursor ||
+      (afterPage.nextCursor === prevCursor && afterPage.items.length === prevCount)
+    ) {
+      return
+    }
   }
 }
 
@@ -780,7 +974,10 @@ async function refreshAccounts(append = false): Promise<void> {
     const page = await plugin.request('router.listAccounts', input)
     if (seq !== accountListReqSeq) return
     if (append && prev) {
-      const mergedItems = [...prev.items, ...page.items]
+      const byId = new Map<string, AccountSummaryDto>()
+      for (const item of prev.items) byId.set(item.id, item)
+      for (const item of page.items) byId.set(item.id, item)
+      const mergedItems = Array.from(byId.values())
       set(accountPageAtom, {
         ...page,
         items: mergedItems
@@ -1143,21 +1340,26 @@ async function triggerCheckNow(accountId: string): Promise<void> {
 }
 
 async function submitBackfill(): Promise<void> {
-  const accounts = read(accountPageAtom)?.items ?? []
   const rawDraft = read(backfillDraftAtom)
-  const fallbackAccount =
-    accounts.find((a) => a.id === rawDraft.accountId) ??
-    accounts.find((a) => a.enabled) ??
-    accounts[0] ??
-    null
-  const accountId = rawDraft.accountId || fallbackAccount?.id || ''
-  const folderId =
-    rawDraft.folderId ||
-    fallbackAccount?.folders.find((f) => f.enabled)?.id ||
-    fallbackAccount?.folders[0]?.id ||
-    ''
-  const draft = { ...rawDraft, accountId, folderId }
-  if (!draft.accountId || !draft.folderId || !draft.dateSince.trim() || !draft.dateUntil.trim()) {
+  const selection = resolveBackfillSelection({
+    draft: rawDraft,
+    accountPage: read(accountPageAtom),
+    rulePage: read(rulePageAtom)
+  })
+  if (selection.blockingMessage) {
+    set(noticeAtom, {
+      tone: 'warning',
+      title: '补扫选择待确认',
+      message: selection.blockingMessage
+    })
+    return
+  }
+  if (
+    !selection.accountId ||
+    !selection.folderId ||
+    !rawDraft.dateSince.trim() ||
+    !rawDraft.dateUntil.trim()
+  ) {
     set(noticeAtom, {
       tone: 'warning',
       title: '补扫参数不完整',
@@ -1165,18 +1367,14 @@ async function submitBackfill(): Promise<void> {
     })
     return
   }
-  const targetRuleId =
-    draft.targetRuleId.trim() && draft.targetRuleId !== BACKFILL_ALL_RULES_VALUE
-      ? draft.targetRuleId.trim()
-      : ''
   set(busyActionAtom, 'backfill')
   try {
     const res = await plugin.request('router.backfill', {
-      accountId: draft.accountId,
-      folderId: draft.folderId,
-      dateSince: draft.dateSince.trim(),
-      dateUntil: draft.dateUntil.trim(),
-      ...(targetRuleId ? { targetRuleId } : {})
+      accountId: selection.accountId,
+      folderId: selection.folderId,
+      dateSince: rawDraft.dateSince.trim(),
+      dateUntil: rawDraft.dateUntil.trim(),
+      ...(selection.targetRuleId ? { targetRuleId: selection.targetRuleId } : {})
     })
     trackedJobIds.add(res.jobId)
     const existing = read(jobsAtom).find((job) => job.jobId === res.jobId)
@@ -1715,12 +1913,11 @@ export function setup(ctx: PanelContext): void {
       snapshotEventVersion += 1
       set(snapshotAtom, next)
       if (next.activeJobs.length > 0) {
-        set(jobsAtom, mergeJobsList(read(jobsAtom), next.activeJobs))
+        applyIncomingJobs(next.activeJobs)
       }
     }),
     plugin.on('router.jobChanged', (job) => {
-      mergeJob(job)
-      notifyTrackedJobTerminal(job)
+      applyIncomingJobs([job])
     }),
     plugin.on('router.recordsChanged', () => {
       if (read(selectedTabAtom) === 'records') {
@@ -1735,7 +1932,7 @@ export function setup(ctx: PanelContext): void {
     .then((next) => {
       if (initialVer === snapshotEventVersion) {
         set(snapshotAtom, next)
-        set(jobsAtom, mergeJobsList(read(jobsAtom), next.activeJobs))
+        applyIncomingJobs(next.activeJobs)
       }
     })
     .catch((err) => {
@@ -1837,6 +2034,9 @@ function renderOverviewTab() {
                             targetRuleId: ''
                           })
                           set(selectedTabAtom, 'accounts')
+                          if (!existing) {
+                            void ensureAccountLoadedForBackfill(acc.accountId)
+                          }
                         }}
                       >
                         区间补扫
@@ -1940,41 +2140,23 @@ function renderAccountsTab() {
   const diagSecret = read(diagnosticSecretAtom)
   const busy = read(busyActionAtom)
   const loadedAccounts = page?.items ?? []
-  const backfillAccountOptions = loadedAccounts.map((acc) => ({
-    value: acc.id,
-    label: acc.enabled ? acc.label : `${acc.label}（已停用）`
-  }))
-  const selectedBackfillAccount =
-    loadedAccounts.find((acc) => acc.id === backfill.accountId) ??
-    loadedAccounts.find((acc) => acc.enabled) ??
-    loadedAccounts[0] ??
-    null
-  const backfillFolderOptions = (selectedBackfillAccount?.folders ?? []).map((f) => ({
-    value: f.id,
-    label: f.enabled ? f.name : `${f.name}（已停用）`
-  }))
-  const selectedBackfillFolderId =
-    selectedBackfillAccount &&
-    selectedBackfillAccount.folders.some((f) => f.id === backfill.folderId)
-      ? backfill.folderId
-      : (selectedBackfillAccount?.folders.find((f) => f.enabled)?.id ??
-        selectedBackfillAccount?.folders[0]?.id ??
-        '')
-  const backfillRuleCandidates = selectedBackfillAccount
-    ? (read(rulePageAtom)?.items ?? []).filter((r) => r.accountId === selectedBackfillAccount.id)
-    : []
-  const backfillRuleOptions = [
-    { value: BACKFILL_ALL_RULES_VALUE, label: '不限定规则（按全量优先级）' },
-    ...backfillRuleCandidates.map((r) => ({
-      value: r.id,
-      label: `#${r.priority} · ${r.name}${r.enabled ? '' : '（已停用）'}`
-    }))
-  ]
-  const selectedBackfillRuleValue =
-    backfill.targetRuleId && backfillRuleCandidates.some((r) => r.id === backfill.targetRuleId)
-      ? backfill.targetRuleId
-      : BACKFILL_ALL_RULES_VALUE
-  const latestBackfillJob = read(jobsAtom).find((job) => job.kind === 'backfill') ?? null
+  const loadedRulePage = read(rulePageAtom)
+  const backfillSelection = resolveBackfillSelection({
+    draft: backfill,
+    accountPage: page,
+    rulePage: loadedRulePage
+  })
+  const latestBackfillJob = backfillSelection.accountId
+    ? (read(jobsAtom).find(
+        (job) => job.kind === 'backfill' && job.accountId === backfillSelection.accountId
+      ) ?? null)
+    : null
+  const latestBackfillAccountLabel =
+    latestBackfillJob
+      ? (loadedAccounts.find((a) => a.id === latestBackfillJob.accountId)?.label ??
+        read(snapshotAtom)?.accounts.find((a) => a.accountId === latestBackfillJob.accountId)?.label ??
+        latestBackfillJob.accountId)
+      : ''
   const identityChanged =
     draft !== null && !draft.isNew && identityKeyOf(draft) !== draft.originalIdentityKey
   const proxyChanged =
@@ -2319,11 +2501,21 @@ function renderAccountsTab() {
 
       <Card title="区间补扫" description="按起止日期（含首尾）检索遗漏邮件，遵循去重且不改变日常增量水位。">
         <Stack gap="sm">
-          {backfillAccountOptions.length > 0 ? (
+          {backfillSelection.blockingMessage ? (
+            <Callout tone="warning" title="补扫选择待确认">
+              {backfillSelection.blockingMessage}
+            </Callout>
+          ) : null}
+          {backfillSelection.accountOptions.length > 0 ? (
             <Select
               label="补扫账号"
-              value={selectedBackfillAccount?.id ?? ''}
-              options={backfillAccountOptions}
+              value={
+                backfillSelection.accountStatus === 'resolved'
+                  ? backfillSelection.accountId
+                  : ''
+              }
+              placeholder="当前已选账号未加载或已失效，请加载或重新选择"
+              options={backfillSelection.accountOptions}
               onChange={(nextAccountId) => {
                 const nextAccount = loadedAccounts.find((a) => a.id === nextAccountId)
                 const nextFolderId =
@@ -2346,15 +2538,29 @@ function renderAccountsTab() {
               onChange={(v) => set(backfillDraftAtom, { ...backfill, accountId: v })}
             />
           )}
-          {backfillFolderOptions.length > 0 ? (
+          {page?.nextCursor ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => refreshAccounts(true)}
+            >
+              加载更多账号
+            </Button>
+          ) : null}
+          {backfillSelection.folderOptions.length > 0 ? (
             <Select
               label="补扫文件夹"
-              value={selectedBackfillFolderId}
-              options={backfillFolderOptions}
+              value={
+                backfillSelection.folderStatus === 'resolved'
+                  ? backfillSelection.folderId
+                  : ''
+              }
+              placeholder="请选择有效文件夹"
+              options={backfillSelection.folderOptions}
               onChange={(nextFolderId) =>
                 set(backfillDraftAtom, {
                   ...backfill,
-                  accountId: selectedBackfillAccount?.id ?? backfill.accountId,
+                  accountId: backfillSelection.accountId,
                   folderId: nextFolderId
                 })
               }
@@ -2383,19 +2589,41 @@ function renderAccountsTab() {
           </Row>
           <Select
             label="限定规则（可选，仍按全量独占语义判定）"
-            value={selectedBackfillRuleValue}
-            options={backfillRuleOptions}
+            value={backfillSelection.selectedRuleOptionValue}
+            placeholder="当前已选规则未加载或已失效"
+            options={backfillSelection.ruleOptions}
             onChange={(v) =>
               set(backfillDraftAtom, {
                 ...backfill,
-                targetRuleId: v === BACKFILL_ALL_RULES_VALUE ? '' : v
+                targetRuleId: decodeBackfillRuleOption(v)
               })
             }
           />
+          <Row gap="xs" wrap>
+            {loadedRulePage?.nextCursor ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => refreshRules(true)}
+              >
+                加载更多规则
+              </Button>
+            ) : null}
+            {backfillSelection.ruleStatus !== 'all' &&
+            backfillSelection.ruleStatus !== 'resolved' ? (
+              <Button
+                size="xs"
+                variant="outline"
+                onPress={() => set(backfillDraftAtom, { ...backfill, targetRuleId: '' })}
+              >
+                改为不限定规则
+              </Button>
+            ) : null}
+          </Row>
           <Button
             variant="outline"
             icon="calendar"
-            disabled={busy === 'backfill'}
+            disabled={busy === 'backfill' || backfillSelection.blockingMessage !== null}
             onPress={submitBackfill}
           >
             提交区间补扫
@@ -2411,6 +2639,9 @@ function renderAccountsTab() {
                   {jobStatusBadge(latestBackfillJob.status).label}
                 </Badge>
               </Row>
+              <Text size="xs" muted>
+                {`账号：${latestBackfillAccountLabel} · 更新时间：${latestBackfillJob.updatedAt}`}
+              </Text>
               <Text size="xs">{latestBackfillJob.summary}</Text>
               <KeyValue
                 label="补扫统计"

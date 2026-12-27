@@ -689,8 +689,8 @@ test('logs sanitized error codes and maps accurate Chinese errorSummary on backf
           'host=imap.example.invalid user=alice@example.invalid pass=TOPSECRET'
         ),
       expectedCode: 'connection_closed',
-      expectedBackfillSummary: 'IMAP 连接已断开且重连后仍失败',
-      expectedCheckSummary: 'IMAP 连接已断开且重连后仍失败'
+      expectedBackfillSummary: 'IMAP 连接已断开，请稍后重试',
+      expectedCheckSummary: 'IMAP 连接已断开，请稍后重试'
     },
     {
       name: 'auth_failed',
@@ -724,8 +724,8 @@ test('logs sanitized error codes and maps accurate Chinese errorSummary on backf
       throwErr: () =>
         new ArchiveError('io_failed', 'EACCES writing /tmp-archive-io/synthetic'),
       expectedCode: 'archive_io_failed',
-      expectedBackfillSummary: '本地归档目录不可写或路径无效',
-      expectedCheckSummary: '本地归档目录不可写或路径无效'
+      expectedBackfillSummary: '本地归档目录不可写或 IO 失败',
+      expectedCheckSummary: '本地归档目录不可写或 IO 失败'
     }
   ]
 
@@ -786,7 +786,8 @@ test('logs sanitized error codes and maps accurate Chinese errorSummary on backf
       worker.logs.some(
         (line) =>
           line.includes(`backfill job failed jobId=${bf.jobId}`) &&
-          line.includes(`accountId=acc_err code=${tc.expectedCode}`)
+          line.includes(`code=${tc.expectedCode}`) &&
+          !line.includes('accountId=')
       ),
       `expected sanitized backfill log for ${tc.name}`
     )
@@ -801,7 +802,8 @@ test('logs sanitized error codes and maps accurate Chinese errorSummary on backf
       worker.logs.some(
         (line) =>
           line.includes(`check_now job failed jobId=${ck.jobId}`) &&
-          line.includes(`accountId=acc_err code=${tc.expectedCode}`)
+          line.includes(`code=${tc.expectedCode}`) &&
+          !line.includes('accountId=')
       ),
       `expected sanitized check_now log for ${tc.name}`
     )
@@ -823,4 +825,197 @@ test('logs sanitized error codes and maps accurate Chinese errorSummary on backf
   }
 
   await worker.deactivate()
+})
+
+test('backfill rejects cross-account or wrong-folder targetRuleId and retries disconnected poll session end-to-end', async () => {
+  let connSeq = 0
+  let droppedSearchOnce = false
+  let searchAttempts = 0
+  let resolveInitialPollReady!: () => void
+  const initialPollReady = new Promise<void>((resolve) => {
+    resolveInitialPollReady = resolve
+  })
+
+  main.setWorkerRuntimeDepsForTesting({
+    throttleMs: 0,
+    createImapClient: () => {
+      connSeq += 1
+      const connId = connSeq
+      return makeFakeImapClient({
+        async examine(folder) {
+          return { folder, exists: 3, uidValidity: 200, uidNext: 0 }
+        },
+        async searchLatestUids() {
+          resolveInitialPollReady()
+          return []
+        },
+        async searchUidsSince() {
+          searchAttempts += 1
+          if (connId === 1 && !droppedSearchOnce) {
+            droppedSearchOnce = true
+            throw new ImapError('connection_closed', 'stale idle connection on SEARCH')
+          }
+          return []
+        }
+      })
+    },
+    clipboardWriter: async () => false
+  })
+
+  const host = mockHost({
+    results: {
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  try {
+    const acc1 = await worker.request('router.saveAccount', {
+      expectedRevision: 0,
+      account: {
+        id: 'acc_poll',
+        label: 'Poll Acc',
+        enabled: true,
+        preset: '163',
+        host: 'imap.example.invalid',
+        port: 993,
+        tlsMode: 'tls',
+        username: 'poll@example.invalid',
+        sendImapId: true,
+        syncMode: 'poll',
+        pollIntervalMinutes: 10,
+        folders: [
+          { id: 'inbox', name: 'INBOX', enabled: true },
+          { id: 'archive', name: 'Archive', enabled: true }
+        ]
+      },
+      password: 'temp-auth-password'
+    })
+    assert.equal(acc1.status, 'saved')
+    if (acc1.status !== 'saved') return
+
+    const acc2 = await worker.request('router.saveAccount', {
+      expectedRevision: acc1.configRevision,
+      account: {
+        id: 'acc_other',
+        label: 'Other Acc',
+        enabled: false,
+        preset: '163',
+        host: 'imap.example.invalid',
+        port: 993,
+        tlsMode: 'tls',
+        username: 'other@example.invalid',
+        sendImapId: true,
+        syncMode: 'manual',
+        pollIntervalMinutes: 10,
+        folders: [{ id: 'inbox', name: 'INBOX', enabled: true }]
+      },
+      password: 'temp-auth-password'
+    })
+    assert.equal(acc2.status, 'saved')
+    if (acc2.status !== 'saved') return
+
+    const prof = await worker.request('router.saveArchiveProfile', {
+      expectedRevision: acc2.configRevision,
+      profile: {
+        id: 'prof_bf',
+        name: 'Default',
+        rootDirectory: '/tmp-archive-bf',
+        subdirectoryTemplate: '{YYYY-MM}/{shortId}',
+        extractLinks: true,
+        saveInlineParts: false,
+        maxMessageBytes: 32 * 1024 * 1024
+      }
+    })
+    assert.equal(prof.status, 'ok')
+    if (prof.status !== 'ok') return
+
+    const otherRule = await worker.request('router.saveRule', {
+      expectedRevision: prof.configRevision,
+      rule: {
+        id: 'r_other',
+        name: 'Other Rule',
+        enabled: true,
+        priority: 10,
+        accountId: 'acc_other',
+        folderIds: [],
+        allowedSenders: [],
+        blockedSenders: [],
+        matchMode: 'all',
+        conditions: [{ field: 'subject', operator: 'contains', value: 'x' }],
+        archiveProfileId: 'prof_bf',
+        markAsRead: false,
+        target: { id: 't_1', kind: 'local', notify: true }
+      }
+    })
+    assert.equal(otherRule.status, 'saved')
+    if (otherRule.status !== 'saved') return
+
+    const archiveOnlyRule = await worker.request('router.saveRule', {
+      expectedRevision: otherRule.configRevision,
+      rule: {
+        id: 'r_archive_only',
+        name: 'Archive Only',
+        enabled: true,
+        priority: 20,
+        accountId: 'acc_poll',
+        folderIds: ['archive'],
+        allowedSenders: [],
+        blockedSenders: [],
+        matchMode: 'all',
+        conditions: [{ field: 'subject', operator: 'contains', value: 'y' }],
+        archiveProfileId: 'prof_bf',
+        markAsRead: false,
+        target: { id: 't_2', kind: 'local', notify: true }
+      }
+    })
+    assert.equal(archiveOnlyRule.status, 'saved')
+
+    await assert.rejects(
+      () =>
+        worker.request('router.backfill', {
+          accountId: 'acc_poll',
+          folderId: 'inbox',
+          dateSince: '2026-12-01',
+          dateUntil: '2026-12-02',
+          targetRuleId: 'r_other'
+        }),
+      /不属于当前账号/
+    )
+    await assert.rejects(
+      () =>
+        worker.request('router.backfill', {
+          accountId: 'acc_poll',
+          folderId: 'inbox',
+          dateSince: '2026-12-01',
+          dateUntil: '2026-12-02',
+          targetRuleId: 'r_archive_only'
+        }),
+      /不适用于当前文件夹/
+    )
+
+    await Promise.race([
+      initialPollReady,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('initialPollReady timed out')), 2_000)
+      )
+    ])
+    const started = Date.now()
+    const bf = await worker.request('router.backfill', {
+      accountId: 'acc_poll',
+      folderId: 'inbox',
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-02'
+    })
+    const bfDone = await waitFor(async () => {
+      const job = await worker.request('router.getJob', { jobId: bf.jobId })
+      return job && job.status === 'completed' ? job : null
+    })
+    assert.equal(bfDone.status, 'completed')
+    assert.equal(droppedSearchOnce, true)
+    assert.equal(searchAttempts, 2)
+    assert.ok(Date.now() - started < 2_500)
+  } finally {
+    await worker.deactivate()
+  }
 })

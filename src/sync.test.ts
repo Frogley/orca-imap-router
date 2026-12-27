@@ -5,7 +5,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { archiveMessage } from './archive.ts'
 import { retryUncertainRequest } from './dispatch.ts'
-import type { FetchBodyPartsOptions, FetchedBodyPartsResult, ImapExamineResult, MailSummary } from './mail/imap.ts'
+import { ImapError, type FetchBodyPartsOptions, type FetchedBodyPartsResult, type ImapExamineResult, type MailSummary } from './mail/imap.ts'
 import type { ParsedMail } from './mail/mime.ts'
 import type { OrcaCliClient } from './orca-cli.ts'
 import { RouterStore } from './store.ts'
@@ -1193,4 +1193,70 @@ test('M17 keeps locked intent target after rule edit and refuses fallback after 
   const finished = await retryPromise
   assert.equal(finished.status, 'accepted')
   assert.equal((await store.getDispatchRecord('rec-r04-live'))?.status, 'accepted')
+})
+
+test('backfillFolder rethrows retryable connection_closed from searchUidsSince and returns incomplete when budget expires', async () => {
+  const root = await makeRoot('sync-backfill-disconnect')
+  const { store, intents, config } = createHarness(root)
+  const folder = config.accounts[0].folders[0]
+  const cliNoop: OrcaCliClient = {
+    async listBots() {
+      return []
+    },
+    async listBotChats() {
+      return []
+    },
+    async sendHandoff() {
+      return { status: 'failed', errorCode: 'cli_unavailable', error: 'unused' }
+    }
+  }
+
+  // connection_closed during searchUidsSince MUST propagate to ImapSessionManager for reconnect retry.
+  const closedClient = createFakeClient({
+    examine: () => ({ folder: 'INBOX', exists: 5, uidValidity: 800, uidNext: 6 }),
+    searchUidsSince: () => {
+      throw new ImapError('connection_closed', 'socket closed during UID SEARCH')
+    },
+    summaries: new Map()
+  })
+  await assert.rejects(
+    () =>
+      backfillFolder(
+        {
+          config,
+          accountId: 'acc-1',
+          folder,
+          client: closedClient,
+          dateSince: '2026-12-01',
+          dateUntil: '2026-12-02'
+        },
+        { store, cli: cliNoop, intents }
+      ),
+    (err: unknown) => err instanceof ImapError && err.code === 'connection_closed'
+  )
+
+  // Budget-exhausted timeout during searchUidsSince returns incomplete rather than triggering retry.
+  let clock = 1_000
+  const budgetTimeoutClient = createFakeClient({
+    examine: () => ({ folder: 'INBOX', exists: 5, uidValidity: 800, uidNext: 6 }),
+    searchUidsSince: () => {
+      clock += 2_000
+      throw new ImapError('timeout', 'UID SEARCH exceeded budget')
+    },
+    summaries: new Map()
+  })
+  const budgetRes = await backfillFolder(
+    {
+      config,
+      accountId: 'acc-1',
+      folder,
+      client: budgetTimeoutClient,
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-02',
+      budgetMs: 1_000
+    },
+    { store, cli: cliNoop, intents, now: () => clock }
+  )
+  assert.equal(budgetRes.status, 'incomplete')
+  assert.equal(budgetRes.failedCount, 1)
 })

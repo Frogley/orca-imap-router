@@ -294,6 +294,19 @@ function isFatalTransportError(err: unknown): boolean {
   )
 }
 
+function isRetryableBackfillDisconnect(
+  err: unknown,
+  deadlineMs: number | null,
+  nowFn: () => number
+): boolean {
+  if (!(err instanceof ImapError)) return false
+  if (err.code === 'connection_closed') return true
+  if (err.code === 'timeout') {
+    return deadlineMs === null || nowFn() < deadlineMs
+  }
+  return false
+}
+
 async function persistProcessedSnapshot(
   store: RouterStore,
   accountId: string,
@@ -1576,6 +1589,8 @@ export async function backfillFolder(
   const { config, accountId, folder, client, dateSince, dateUntil, targetRuleId, budgetMs, signal } =
     input
   const batchSize = Math.max(1, Math.min(40, deps.summaryBatchSize ?? DEFAULT_SUMMARY_BATCH_SIZE))
+  const nowFn = deps.now ?? Date.now
+  const deadlineMs = budgetMs !== undefined && budgetMs > 0 ? nowFn() + budgetMs : null
   const warnings: string[] = []
 
   // Strict inclusive date validation via Phase 1 helpers.
@@ -1633,6 +1648,9 @@ export async function backfillFolder(
         warnings,
         error: 'Backfill cancelled'
       }
+    }
+    if (isRetryableBackfillDisconnect(err, deadlineMs, nowFn)) {
+      throw err
     }
     return {
       status: 'incomplete',
@@ -1767,7 +1785,7 @@ export async function backfillFolder(
         const check = await verifyReExaminedUidValidity(client, folder.name, examine.uidValidity).catch(
           () => ({ ok: false as const, observedUidValidity: 0 })
         )
-        if (!check.ok) {
+        if (!check.ok && check.observedUidValidity > 0) {
           return {
             status: 'incomplete',
             accountId,
@@ -1785,6 +1803,27 @@ export async function backfillFolder(
             error: `UIDVALIDITY changed or unconfirmed after SELECT error during backfill`
           }
         }
+        if (!check.ok && !isRetryableBackfillDisconnect(err, deadlineMs, nowFn)) {
+          return {
+            status: 'incomplete',
+            accountId,
+            folderId: folder.id,
+            uidValidity: examine.uidValidity,
+            matchedDateCount: uids.length,
+            processedCount,
+            archivedCount,
+            dispatchedCount,
+            skippedDuplicateCount,
+            skippedOtherRuleCount,
+            noMatchCount,
+            failedCount,
+            warnings,
+            error: `UIDVALIDITY changed or unconfirmed after SELECT error during backfill`
+          }
+        }
+      }
+      if (!signal?.aborted && isRetryableBackfillDisconnect(err, deadlineMs, nowFn)) {
+        throw err
       }
       if (isFatalTransportError(err)) {
         return {

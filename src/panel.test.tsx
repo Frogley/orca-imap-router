@@ -601,21 +601,21 @@ test('links backfill Select controls by account, renders in-place backfill job s
   // Defaults to the first enabled account and its first enabled folder.
   assert.equal(view.valueOf({ label: '补扫账号' }), 'acc-1')
   assert.equal(view.valueOf({ label: '补扫文件夹' }), 'f-inbox')
-  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), '__all__')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), 'all')
 
   // Select account-1 rule, then switch account -> folder updates & rule resets to all.
-  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'r-acc1')
-  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), 'r-acc1')
+  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'rule:r-acc1')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), 'rule:r-acc1')
   await view.select({ label: '补扫账号' }, 'acc-2')
   assert.equal(view.valueOf({ label: '补扫文件夹' }), 'f-alt')
-  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), '__all__')
+  assert.equal(view.valueOf({ label: '限定规则（可选，仍按全量独占语义判定）' }), 'all')
   const ruleSelect = view.find({ label: '限定规则（可选，仍按全量独占语义判定）' })
   const ruleOptionValues = ((ruleSelect?.props.options ?? []) as Array<{ value: string }>).map(
     (o) => o.value
   )
-  assert.deepEqual(ruleOptionValues, ['__all__', 'r-acc2'])
+  assert.deepEqual(ruleOptionValues, ['all', 'rule:r-acc2'])
 
-  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'r-acc2')
+  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'rule:r-acc2')
   await view.type({ label: '起始日期' }, '2026-12-01', { replace: true })
   await view.type({ label: '结束日期' }, '2026-12-05', { replace: true })
   await view.press({ text: '提交区间补扫' })
@@ -725,6 +725,176 @@ test('links backfill Select controls by account, renders in-place backfill job s
     finishedAt: '2026-12-27T02:01:01.000Z'
   })
   assert.ok(view.find({ label: '立即检查已完成' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('blocks wrong-account backfill when selected account is on unloaded page, encodes __all__ rule safely, scopes recent backfill by account, and notifies via snapshotChanged', async () => {
+  const backfillCalls: Array<Record<string, unknown>> = []
+  let allowSecondPage = false
+  const host = mockHost({
+    requests: {
+      'router.getSnapshot': () =>
+        baseSnapshot({
+          configRevision: 2,
+          accounts: [
+            {
+              accountId: 'acc-page2',
+              label: '第二页账号',
+              enabled: true,
+              syncMode: 'poll',
+              effectiveMode: 'poll',
+              effectiveModeReason: 'configured_poll',
+              effectiveModeLabel: '按配置使用定时轮询',
+              state: 'polling',
+              watchedFolderCount: 1,
+              idleSupported: false,
+              attempt: 0,
+              lastCheckAt: null,
+              lastSuccessAt: null,
+              nextRetryAt: null,
+              errorSummary: null
+            }
+          ]
+        }),
+      'router.checkProtection': () => ({ status: 'os-keyring' }),
+      'router.listAccounts': (input) => {
+        if (input?.cursor === 'p2' && allowSecondPage) {
+          return {
+            items: [
+              {
+                id: 'acc-page2',
+                label: '第二页账号',
+                enabled: true,
+                preset: '163',
+                tlsMode: 'tls',
+                sendImapId: true,
+                syncMode: 'poll',
+                pollIntervalMinutes: 10,
+                folderCount: 1,
+                enabledFolderCount: 1,
+                folders: [{ id: 'inbox', name: 'INBOX', enabled: true }],
+                hasProxy: false,
+                runtime: null
+              }
+            ],
+            total: 2,
+            nextCursor: null,
+            configRevision: 2
+          }
+        }
+        return {
+          items: [
+            {
+              id: 'acc-page1',
+              label: '第一页账号',
+              enabled: true,
+              preset: '163',
+              tlsMode: 'tls',
+              sendImapId: true,
+              syncMode: 'poll',
+              pollIntervalMinutes: 10,
+              folderCount: 1,
+              enabledFolderCount: 1,
+              folders: [{ id: 'inbox', name: 'INBOX', enabled: true }],
+              hasProxy: false,
+              runtime: null
+            }
+          ],
+          total: 2,
+          nextCursor: 'p2',
+          configRevision: 2
+        }
+      },
+      'router.listRules': () => ({
+        items: [
+          {
+            id: '__all__',
+            name: '名为双下划线all的规则',
+            enabled: true,
+            priority: 10,
+            accountId: 'acc-page2',
+            folderIds: [],
+            allowedSenders: [],
+            blockedSenders: [],
+            matchMode: 'all',
+            conditions: [{ field: 'subject', operator: 'contains', value: 'z' }],
+            archiveProfileId: 'prof-1',
+            markAsRead: false,
+            target: { id: 't-1', kind: 'local', notify: true }
+          }
+        ],
+        total: 1,
+        nextCursor: null,
+        configRevision: 2
+      }),
+      'router.listArchiveProfiles': () => emptyProfiles,
+      'router.listRecords': () => emptyRecords,
+      'router.backfill': (input) => {
+        backfillCalls.push(input)
+        return { jobId: 'job-snap-only', status: 'queued' }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Simulate overview jump to page-2 account while page-2 is not loaded yet.
+  await view.press({ text: '区间补扫' })
+  // Since mock returns nextCursor='p2' again without allowSecondPage, guard keeps account unloaded and blocks submit!
+  // Now test the explicit guard state before allowSecondPage flips.
+  assert.ok(view.find({ label: '补扫选择待确认' }))
+  assert.equal(view.find({ text: '提交区间补扫' })?.disabled, true)
+  assert.equal(backfillCalls.length, 0)
+
+  // Allow page 2 to load, click "加载更多账号", and verify exact account + '__all__' rule ID submit.
+  allowSecondPage = true
+  await view.press({ text: '加载更多账号' })
+  assert.equal(view.valueOf({ label: '补扫账号' }), 'acc-page2')
+  assert.equal(view.valueOf({ label: '补扫文件夹' }), 'inbox')
+  await view.select({ label: '限定规则（可选，仍按全量独占语义判定）' }, 'rule:__all__')
+  await view.type({ label: '起始日期' }, '2026-12-01', { replace: true })
+  await view.type({ label: '结束日期' }, '2026-12-02', { replace: true })
+  await view.press({ text: '提交区间补扫' })
+  assert.deepEqual(backfillCalls, [
+    {
+      accountId: 'acc-page2',
+      folderId: 'inbox',
+      dateSince: '2026-12-01',
+      dateUntil: '2026-12-02',
+      targetRuleId: '__all__'
+    }
+  ])
+
+  // M-06: terminal state delivered only via router.snapshotChanged MUST update top noticeAtom.
+  await view.post('router.snapshotChanged', {
+    ...baseSnapshot({ configRevision: 2 }),
+    activeJobs: [
+      {
+        jobId: 'job-snap-only',
+        kind: 'backfill',
+        accountId: 'acc-page2',
+        status: 'completed',
+        processedCount: 1,
+        archivedCount: 1,
+        dispatchedCount: 0,
+        skippedDuplicateCount: 0,
+        failedCount: 0,
+        summary: '补扫完成：命中区间 1，新增归档 1，派发 0，去重 0。',
+        errorSummary: null,
+        startedAt: '2026-12-27T02:10:00.000Z',
+        updatedAt: '2026-12-27T02:10:02.000Z',
+        finishedAt: '2026-12-27T02:10:02.000Z'
+      }
+    ]
+  })
+  assert.ok(view.find({ type: 'Callout', label: '区间补扫已完成' }))
+  assert.ok(view.find({ text: /账号：第二页账号/ }))
+
+  // m-03: switching to acc-page1 hides acc-page2's backfill stats.
+  await view.select({ label: '补扫账号' }, 'acc-page1')
+  assert.equal(view.find({ text: '最近补扫任务' }), null)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
