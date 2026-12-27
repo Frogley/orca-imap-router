@@ -1793,14 +1793,30 @@ export class ImapClient {
 
   private async writeRaw(data: string | Buffer): Promise<void> {
     const sock = this.socket
-    if (!sock || sock.destroyed || !sock.writable) {
+    const isClosed =
+      !sock ||
+      sock.destroyed ||
+      !sock.writable ||
+      ('closed' in sock && Boolean(sock.closed)) ||
+      ('writableEnded' in sock && Boolean(sock.writableEnded)) ||
+      ('readableEnded' in sock && Boolean(sock.readableEnded))
+    if (isClosed) {
       throw this.closedError ?? new ImapError('connection_closed', 'IMAP socket is not writable')
     }
     await new Promise<void>((resolve, reject) => {
-      sock.write(data, (err) => {
-        if (err) reject(new ImapError('connection_closed', sanitizeImapError(err.message)))
-        else resolve()
-      })
+      try {
+        sock.write(data, (err) => {
+          if (err) reject(new ImapError('connection_closed', sanitizeImapError(err.message)))
+          else resolve()
+        })
+      } catch (err) {
+        reject(
+          new ImapError(
+            'connection_closed',
+            sanitizeImapError(err instanceof Error ? err.message : String(err))
+          )
+        )
+      }
     })
   }
 
@@ -1810,6 +1826,15 @@ export class ImapClient {
     }
     if (this.closedError) {
       return Promise.reject(this.closedError)
+    }
+    const sock = this.socket
+    if (
+      !sock ||
+      sock.destroyed ||
+      ('closed' in sock && Boolean(sock.closed)) ||
+      ('readableEnded' in sock && Boolean(sock.readableEnded))
+    ) {
+      return Promise.reject(new ImapError('connection_closed', 'IMAP connection closed by peer'))
     }
     if (abortSignal?.aborted) {
       return Promise.reject(new ImapError('timeout', 'IMAP wait aborted'))
@@ -1857,6 +1882,10 @@ export class ImapClient {
     this.failAllWaiters(new ImapError('connection_closed', sanitizeImapError(err.message)))
   }
 
+  private readonly onSocketEnd = () => {
+    this.failAllWaiters(new ImapError('connection_closed', 'IMAP connection ended by peer'))
+  }
+
   private readonly onSocketClose = () => {
     this.failAllWaiters(new ImapError('connection_closed', 'IMAP connection closed by peer'))
   }
@@ -1867,12 +1896,14 @@ export class ImapClient {
     }
     sock.on('data', this.onSocketData)
     sock.on('error', this.onSocketError)
+    sock.on('end', this.onSocketEnd)
     sock.on('close', this.onSocketClose)
   }
 
   private detachSocketListeners(sock: net.Socket | tls.TLSSocket | Duplex): void {
     sock.off('data', this.onSocketData)
     sock.off('error', this.onSocketError)
+    sock.off('end', this.onSocketEnd)
     sock.off('close', this.onSocketClose)
   }
 

@@ -7,7 +7,7 @@ import { isSafeStorageKeySegment, hasEmptyConditions, validatePhase2RoutingRule 
 import { AccountCoordinator, type CoordinatorAccountStatus } from './coordinator.ts'
 import { runReadOnlyDiagnostic, type DiagnosticImapClientLike } from './diagnostics.ts'
 import { getActiveSendingRecordIds, redispatchArchive, type LocalNotifyFn } from './dispatch.ts'
-import { ImapClient, formatImapDate } from './mail/imap.ts'
+import { ImapClient, ImapError, formatImapDate } from './mail/imap.ts'
 import { DefaultOrcaCliClient, type OrcaCliClient } from './orca-cli.ts'
 import {
   buildAccountPage,
@@ -966,8 +966,15 @@ function registerHandlers(state: WorkerState): void {
       if (typeof input.targetRuleId !== 'string' || !isSafeStorageKeySegment(input.targetRuleId)) {
         throw makeHostError('invalid_params', 'targetRuleId 参数无效。')
       }
-      if (!cfg?.rules.some((r) => r.id === input.targetRuleId)) {
+      const targetRule = cfg?.rules.find((r) => r.id === input.targetRuleId)
+      if (!targetRule) {
         throw makeHostError('invalid_params', '指定的 targetRuleId 不存在。')
+      }
+      if (targetRule.accountId !== account.id) {
+        throw makeHostError('invalid_params', '指定的 targetRuleId 不属于当前账号。')
+      }
+      if (targetRule.folderIds.length > 0 && !targetRule.folderIds.includes(input.folderId)) {
+        throw makeHostError('invalid_params', '指定的 targetRuleId 不适用于当前文件夹。')
       }
       targetRuleId = input.targetRuleId
     }
@@ -1464,6 +1471,90 @@ async function mapStoreMutationError(
   return { status: 'validation_failed', message: '操作失败，请检查输入后重试。' }
 }
 
+const SAFE_STANDARD_ERROR_CODES: ReadonlyMap<string, string> = new Map([
+  ['AbortError', 'aborted'],
+  ['TimeoutError', 'timeout'],
+  ['RangeError', 'range_error'],
+  ['TypeError', 'type_error'],
+  ['SyntaxError', 'syntax_error']
+])
+
+function classifyJobErrorCode(err: unknown): string {
+  if (err instanceof ImapError) return err.code
+  if (err instanceof StoreError) return `store_${err.code}`
+  if (err instanceof ArchiveError) return `archive_${err.code}`
+  if (err instanceof Error) {
+    const standard = SAFE_STANDARD_ERROR_CODES.get(err.name)
+    if (standard) return standard
+    const msg = err.message
+    if (/^Session (?:is not active|stopping|stopped)$/.test(msg)) return 'session_inactive'
+    if (/session is not ready|is not registered$/.test(msg)) return 'session_not_ready'
+    if (/is disabled(?: or stopping)?$/.test(msg)) return 'account_disabled'
+    if (/^Folder "[^"]+" not found on account /.test(msg)) return 'folder_not_found'
+  }
+  return 'unknown_error'
+}
+
+function mapJobErrorSummary(
+  code: string,
+  kind: 'backfill' | 'check_now',
+  isManualMode = false
+): string {
+  switch (code) {
+    case 'connection_closed':
+      return isManualMode
+        ? 'IMAP 连接已断开，请稍后重试'
+        : 'IMAP 连接已断开且重连后仍失败'
+    case 'auth_failed':
+      return '邮箱认证失败，请检查授权码'
+    case 'timeout':
+      return kind === 'backfill'
+        ? 'IMAP 连接或检索超时，可缩小日期范围重试'
+        : 'IMAP 连接或检索超时，请稍后重试'
+    case 'protocol_limit':
+      return kind === 'backfill'
+        ? '服务端响应超出安全上限，请缩小日期范围'
+        : '服务端响应超出安全上限，请稍后重试'
+    case 'command_rejected':
+      return 'IMAP 服务端拒绝了当前请求，请检查文件夹或稍后重试'
+    case 'invalid_argument':
+      return kind === 'backfill'
+        ? '补扫日期或文件夹参数无效，请核对后重试'
+        : '检查参数无效，请核对账号与文件夹配置'
+    case 'store_keyring_unavailable':
+      return '系统钥匙串不可用，请检查系统钥匙串状态后重试'
+    case 'store_secret_missing':
+      return '已保存授权码缺失，请编辑账号重新输入授权码'
+    case 'archive_corrupt':
+      return '本地归档元数据已损坏，请检查归档目录'
+    case 'archive_exists_conflict':
+      return '本地归档目录冲突，已拒绝覆盖'
+    case 'archive_path_escape':
+    case 'archive_symlink_escape':
+    case 'archive_invalid_profile':
+      return '本地归档路径无效或越界，请检查归档策略配置'
+    case 'archive_io_failed':
+      return '本地归档目录不可写或 IO 失败'
+    case 'account_disabled':
+      return '账号已停用，请先启用账号后重试'
+    case 'folder_not_found':
+      return '指定文件夹不存在，请核对文件夹配置'
+    case 'session_not_ready':
+    case 'session_inactive':
+      return '监听会话尚未就绪，请稍后重试或检查账号状态'
+    default:
+      if (code.startsWith('archive_')) {
+        return '本地归档目录不可写或路径无效'
+      }
+      if (code.startsWith('store_')) {
+        return '本地配置或存储状态异常，请检查插件存储'
+      }
+      return kind === 'backfill'
+        ? '区间补扫失败：账号未就绪或连接异常，请查看插件日志或执行只读诊断。'
+        : '立即检查失败：账号未就绪或连接异常，请查看插件日志或执行只读诊断。'
+  }
+}
+
 async function runCheckNowJob(
   state: WorkerState,
   jobId: string,
@@ -1517,15 +1608,21 @@ async function runCheckNowJob(
     )
     scheduleRecordsChanged(state, { reason: 'job_finished', accountId, updatedAt: finishedAt })
     scheduleSnapshotBroadcast(state)
-  } catch {
+  } catch (err) {
     const finishedAt = new Date(state.nowFn()).toISOString()
+    const code = classifyJobErrorCode(err)
+    const cfg = await loadConfigSafe(state)
+    const isManualMode = cfg?.accounts.find((a) => a.id === accountId)?.syncMode === 'manual'
+    if (!state.stopping) {
+      state.orca.log(`check_now job failed jobId=${jobId} code=${code}`)
+    }
     recordJob(
       state,
       {
         ...base,
         status: state.stopping ? 'aborted' : 'failed',
         summary: state.stopping ? '检查任务随插件停用中止。' : '立即检查失败。',
-        errorSummary: state.stopping ? null : '账号未就绪或连接异常，请检查状态或执行只读诊断。',
+        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'check_now', isManualMode),
         updatedAt: finishedAt,
         finishedAt
       },
@@ -1597,15 +1694,21 @@ async function runBackfillJob(
       updatedAt: finishedAt
     })
     scheduleSnapshotBroadcast(state)
-  } catch {
+  } catch (err) {
     const finishedAt = new Date(state.nowFn()).toISOString()
+    const code = classifyJobErrorCode(err)
+    const cfg = await loadConfigSafe(state)
+    const isManualMode = cfg?.accounts.find((a) => a.id === input.accountId)?.syncMode === 'manual'
+    if (!state.stopping) {
+      state.orca.log(`backfill job failed jobId=${jobId} code=${code}`)
+    }
     recordJob(
       state,
       {
         ...base,
         status: state.stopping ? 'aborted' : 'failed',
         summary: state.stopping ? '补扫任务随插件停用中止。' : '区间补扫失败。',
-        errorSummary: state.stopping ? null : '日期参数无效、账号未就绪或连接异常。',
+        errorSummary: state.stopping ? null : mapJobErrorSummary(code, 'backfill', isManualMode),
         updatedAt: finishedAt,
         finishedAt
       },
